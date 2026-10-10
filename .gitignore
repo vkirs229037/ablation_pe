@@ -1,8 +1,10 @@
 data
-result
+results
 *.docx
 *.odt
 *.txt
 *.log
 .vscode
 .python-version
+__pycache__
+

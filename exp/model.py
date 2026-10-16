@@ -35,6 +35,21 @@ class FusionMLP(nn.Module):
         return self.classifier(z)
 
 
+def memory_estimate_mb(n_params: int, n_features: int, n_groups: int, batch: int = C.BATCH_SIZE) -> dict:
+    """Аналитическая оценка памяти под тензоры (float32), без накладных расходов библиотек и аллокатора.
+
+    Обучение: веса + градиенты + два буфера Adam (= 16 байт на параметр), плотный входной батч
+    (B × D) и активации, сохраняемые для обратного прохода (≈ 5 тензоров B × ширина слоя на блок).
+    Инференс: веса, входной батч и временные активации (≈ 2 тензора на блок).
+    """
+    width = n_groups * C.EMB_DIM + C.CLS_HIDDEN
+    mb = 2 ** 20
+    return {
+        "mem_estimate_train_mb": (16 * n_params + 4 * batch * n_features + 4 * 5 * batch * width) / mb,
+        "mem_estimate_infer_mb": (4 * n_params + 4 * batch * n_features + 4 * 2 * batch * width) / mb,
+    }
+
+
 def count_parameters(model: FusionMLP) -> dict:
     n = lambda m: sum(p.numel() for p in m.parameters() if p.requires_grad)  # noqa: E731
     out = {"total": n(model), "classifier": n(model.classifier)}

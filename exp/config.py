@@ -14,6 +14,7 @@ TEST_CSV = DATA_DIR / "test_features.csv"
 OUT_DIR = Path("results")
 
 LABEL_COL = "label"
+AVCLASS_COL = "avclass"       # семейство ВПО по AVClass (для разбора пропусков)
 APPEARED_COL = "appeared"
 TEMPORAL_TEST_FROM: str | None = None   # например "2018-09"; None — автоматически
 TEMPORAL_TEST_FRACTION = 0.20
@@ -89,6 +90,9 @@ BATCH_SIZE = 512
 MAX_EPOCHS = 30
 PATIENCE = 5
 TORCH_THREADS = 4             # фиксируется явно; укажите в работе
+# Каждое обучение и тестирование — в отдельном процессе: иначе замеры ОП искажает
+# переиспользование памяти аллокатором (см. exp/workers.py)
+ISOLATE_RUNS = True
 
 CONFIGS = {
     "headers": ["headers"],
@@ -100,9 +104,12 @@ CONFIGS = {
 
 # ---------------------------------------------------------------- порог и тест
 FPR_MAX = 0.01                # порог: max recall при FPR < 1%
-FPR_EXTRA = 0.001             # доп. метрика: recall при FPR < 0,1%
 WARMUP_RUNS = 3
 BOOTSTRAP_ROUNDS = 1000
+
+# ---------------------------------------------------------------- пропуски по семействам AVClass
+FAMILY_TOP = 15               # сколько самых частых семейств показывать отдельно
+FAMILY_MIN_COUNT = 10         # семейство показывается отдельно, если в тестовом пуле ≥ стольких ВПО
 
 # ---------------------------------------------------------------- SHAP
 SHAP_BACKGROUND = 200         # объектов фона (по 100 каждого класса)

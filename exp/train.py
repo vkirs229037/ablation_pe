@@ -9,7 +9,7 @@ from sklearn.metrics import average_precision_score, roc_curve
 from torch import nn
 
 from . import config as C
-from .model import FusionMLP, count_parameters
+from .model import FusionMLP, count_parameters, memory_estimate_mb
 from .prepared import Prepared, model_path
 from .utils import PeakMemory, save_json, set_seed
 
@@ -106,6 +106,8 @@ def train_one(data: Prepared, cfg: str, seed: int) -> dict:
         "train_time_total_s": train_time,
         "epoch_train_time_mean_s": float(np.mean(history["epoch_train_time_s"])),
         "train_peak_rss_delta_mb": mem.delta_mb,
+        "memory_method": mem.method,
+        **memory_estimate_mb(count_parameters(model)["total"], sum(dims.values()), len(dims)),
         "model_size_bytes": path.stat().st_size,
         "params": count_parameters(model),
         **thr,

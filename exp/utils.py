@@ -71,11 +71,39 @@ def to_numeric(series) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- память
+def _status_bytes(key: str) -> int | None:
+    """Значение поля /proc/self/status (VmRSS, VmHWM) в байтах; None, если недоступно."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith(key + ":"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _reset_peak_rss() -> bool:
+    """Сбросить пиковый RSS процесса (VmHWM) средствами ядра Linux: запись «5» в clear_refs."""
+    try:
+        Path("/proc/self/clear_refs").write_text("5")
+    except OSError:
+        return False
+    hwm, rss = _status_bytes("VmHWM"), _status_bytes("VmRSS")
+    return hwm is not None and rss is not None and hwm - rss < 2 ** 20  # сброс сработал
+
+
 class PeakMemory:
     """Пиковый RSS процесса внутри блока with, за вычетом RSS на входе.
 
     tracemalloc не используется: он не видит тензоры PyTorch, выделенные в C++.
-    RSS опрашивается фоновым потоком с интервалом `interval` секунд.
+    Основной способ (Linux): перед блоком пик RSS (VmHWM) сбрасывается через
+    /proc/self/clear_refs, после блока VmHWM читается из /proc/self/status — пик
+    отслеживает само ядро, без опроса и пропусков коротких всплесков. Если это
+    недоступно, RSS опрашивается фоновым потоком с интервалом `interval` секунд.
+
+    Важно: аллокаторы (glibc, PyTorch) не возвращают освобождённую память системе и
+    переиспользуют её, поэтому корректный замер — только в «свежем» процессе, где
+    измеряемый код выполняется впервые (см. exp/workers.py).
     """
 
     def __init__(self, interval: float = 0.005):
@@ -83,11 +111,17 @@ class PeakMemory:
         self.proc = psutil.Process(os.getpid())
 
     def __enter__(self):
+        import gc
+
+        gc.collect()
+        self.kernel = _reset_peak_rss()
+        self.method = "VmHWM" if self.kernel else "polling"
         self.base = self.proc.memory_info().rss
         self.peak = self.base
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        if not self.kernel:
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
         return self
 
     def _run(self):
@@ -96,9 +130,12 @@ class PeakMemory:
             self._stop.wait(self.interval)
 
     def __exit__(self, *exc):
-        self._stop.set()
-        self._thread.join()
-        self.peak = max(self.peak, self.proc.memory_info().rss)
+        if self.kernel:
+            self.peak = max(self.base, _status_bytes("VmHWM") or 0)
+        else:
+            self._stop.set()
+            self._thread.join()
+            self.peak = max(self.peak, self.proc.memory_info().rss)
         return False
 
     @property

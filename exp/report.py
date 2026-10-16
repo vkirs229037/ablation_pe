@@ -21,7 +21,7 @@ COLORS = {"headers": "#2a78d6", "strings": "#eb6834", "bytes": "#1baf7a", "api":
 MARKERS = {"headers": "o", "strings": "s", "bytes": "^", "api": "D", "fusion": "*"}
 INK, INK_MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"
 
-QUALITY = ["pr_auc", "roc_auc", "precision", "recall", "f1", "fpr", "recall_at_fpr_0.1%"]
+QUALITY = ["pr_auc", "roc_auc", "precision", "recall", "f1", "fpr"]
 
 
 def _style(ax):
@@ -37,6 +37,27 @@ def _style(ax):
 def _ms(values) -> tuple[float, float]:
     a = np.asarray(values, dtype=float)
     return float(a.mean()), float(a.std(ddof=1)) if len(a) > 1 else 0.0
+
+
+_TEST_IDX = None
+
+
+def _test_indices():
+    """Метки тестового пула и индексы выборок A и B (без загрузки матриц признаков)."""
+    global _TEST_IDX
+    if _TEST_IDX is None:
+        prep = C.OUT_DIR / "prepared"
+        b = np.load(prep / "test_b_idx.npz")
+        _TEST_IDX = (np.load(prep / "y_test.npy"), np.load(prep / "test_a_idx.npy"),
+                     [b[f"arr_{i}"] for i in range(len(b.files))])
+    return _TEST_IDX
+
+
+def _recall_at_fpr(y, prob, fpr_max) -> float:
+    from sklearn.metrics import roc_curve
+
+    fpr, tpr, _ = roc_curve(y, prob)
+    return float(tpr[fpr < fpr_max].max())
 
 
 def collect() -> pd.DataFrame:
@@ -65,11 +86,23 @@ def collect() -> pd.DataFrame:
         put("train_peak_rss_delta_mb", [t["train_peak_rss_delta_mb"] for t in tr])
         put("params", [t["params"]["total"] for t in tr])
         put("model_size_kb", [t["model_size_bytes"] / 1024 for t in tr])
-        for key in ("infer_time_per_object_ms", "infer_peak_rss_delta_mb"):
-            short = "infer_ms_per_object" if key == "infer_time_per_object_ms" else key
-            put(f"A_{short}", [e["A"][key] for e in ev])
-            put(f"B_{short}", [b[key] for e in ev for b in e["B"]])
+        put("A_infer_ms_per_object", [e["A"]["infer_time_per_object_ms"] for e in ev])
+        put("B_infer_ms_per_object", [b["infer_time_per_object_ms"] for e in ev for b in e["B"]])
+        # ОП инференса: один «холодный» замер на (модель, seed) в отдельном процессе
+        put("infer_peak_rss_delta_mb", [e.get("infer_peak_rss_delta_mb", np.nan) for e in ev])
+        put("mem_estimate_train_mb", [t.get("mem_estimate_train_mb", np.nan) for t in tr])
+        put("mem_estimate_infer_mb", [t.get("mem_estimate_infer_mb", np.nan) for t in tr])
+        row["memory_method"] = ",".join(sorted({x.get("memory_method", "?") for x in tr + ev}))
         put("threshold", [t["threshold"] for t in tr])
+        # перенос порога: FPR и recall на валидации (где порог подбирался) против теста
+        put("val_fpr", [t["val_fpr"] for t in tr])
+        put("val_recall", [t["val_recall"] for t in tr])
+        # «оракульный» recall при FPR < 1%, порог подобран прямо по тесту: сравнение моделей
+        # при действительно одинаковом FPR (на тесте фактический FPR у моделей разный)
+        y, a_idx, b_idx = _test_indices()
+        probs = [np.load(C.OUT_DIR / "eval" / f"prob_{cfg}_seed{s}.npy") for s in C.MODEL_SEEDS]
+        put("A_oracle_recall", [_recall_at_fpr(y[a_idx], p[a_idx], C.FPR_MAX) for p in probs])
+        put("B_oracle_recall", [_recall_at_fpr(y[b], p[b], C.FPR_MAX) for p in probs for b in b_idx])
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -132,6 +165,51 @@ def plot_tradeoff(df: pd.DataFrame) -> None:
 
 
 CM_KEYS = ["tn", "fp", "fn", "tp"]
+
+
+def _fpr_noise_note(split_info: dict) -> str:
+    """Стандартная ошибка оценки FPR ≈ ограничения: чтобы отличить сдвиг от случайного разброса."""
+    p = C.FPR_MAX
+    n_val = round(split_info["val_size"] * (1 - split_info["val_malware_share"]))
+    n_b = round(split_info["test_b_size"] * (1 - split_info["test_b_malware_share"]))
+    se = lambda n: 100 * np.sqrt(p * (1 - p) / n)  # noqa: E731
+    return (f"Легитимных файлов: на валидации {n_val}, в тесте B {n_b}. Стандартная ошибка оценки FPR "
+            f"на уровне {100 * p:g}%: ±{se(n_val):.2f} п.п. на валидации и ±{se(n_b):.2f} п.п. на тесте B — "
+            "расхождение больше нескольких таких ошибок не объясняется случайным разбросом.")
+
+
+def plot_fpr_shift(df: pd.DataFrame) -> None:
+    """FPR на валидации (где выбран порог) и на тесте: сдвиг при переносе порога на более поздние файлы."""
+    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    cfgs = list(df["config"])
+    for i, r in df.reset_index(drop=True).iterrows():
+        c = COLORS[r["config"]]
+        v, t = 100 * r["val_fpr_mean"], 100 * r["B_fpr_mean"]
+        ax.plot([i, i], [v, t], color=c, lw=2, zorder=1)
+        ax.errorbar(i, v, yerr=100 * r["val_fpr_std"], fmt="o", ms=8, mfc="white", mec=c, mew=2,
+                    color=c, capsize=3, zorder=2, label="валидация (подбор порога)" if i == 0 else None)
+        ax.errorbar(i, t, yerr=100 * r["B_fpr_std"], fmt="o", ms=8, color=c, mec="white", mew=1.5,
+                    capsize=3, zorder=3, label="тест B" if i == 0 else None)
+        ax.annotate(f"{t:.2f}%", (i, t), textcoords="offset points", xytext=(10, 0), va="center",
+                    fontsize=8, color=INK)
+    ax.axhline(100 * C.FPR_MAX, color=INK_MUTED, lw=1, ls="--")
+    ax.text(-0.45, 100 * C.FPR_MAX, f"ограничение {100 * C.FPR_MAX:g}%", va="bottom", ha="left",
+            fontsize=8, color=INK_MUTED)
+    ax.set_xticks(range(len(cfgs)), cfgs)
+    ax.set_xlim(-0.5, len(cfgs) - 0.3)
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel("FPR, %", color=INK_MUTED)
+    ax.set_title("FPR при пороге из валидации: валидация против теста", color=INK)
+    _style(ax)
+    ax.grid(axis="x", visible=False)
+    from matplotlib.lines import Line2D  # маркеры легенды — нейтральным цветом, цвет несёт конфигурация
+    handles = [Line2D([], [], ls="", marker="o", ms=8, mfc="white", mec=INK_MUTED, mew=2,
+                      label="валидация (подбор порога)"),
+               Line2D([], [], ls="", marker="o", ms=8, color=INK_MUTED, label="тест B")]
+    ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.0, 1.0))
+    fig.tight_layout()
+    fig.savefig(REP_DIR / "fpr_val_vs_test.png", dpi=150)
+    plt.close(fig)
 
 
 def collect_confusion() -> pd.DataFrame:
@@ -213,6 +291,17 @@ def make_report() -> None:
     plot_losses()
     plot_tradeoff(df)
     plot_confusion(cm)
+    plot_fpr_shift(df)
+
+    from .families import (fn_by_family, markdown_family, markdown_seen, plot_fn_by_family,
+                           plot_fn_by_seen)
+    fam_res = fn_by_family()
+    if fam_res is not None:
+        fam, seen = fam_res
+        fam.to_csv(REP_DIR / "fn_by_avclass.csv", index=False)
+        seen.to_csv(REP_DIR / "fn_by_train_count.csv", index=False)
+        plot_fn_by_family(fam, REP_DIR / "fn_by_avclass.png")
+        plot_fn_by_seen(seen, REP_DIR / "fn_by_train_count.png")
 
     env = load_json(C.OUT_DIR / "environment.json")
     data = load_json(C.OUT_DIR / "prepared" / "split_info.json")
@@ -226,27 +315,59 @@ def make_report() -> None:
     def table(title, prefix):
         cols = [(f"{prefix}_pr_auc", "PR-AUC", 4), (f"{prefix}_roc_auc", "ROC-AUC", 4),
                 (f"{prefix}_precision", "Precision", 4), (f"{prefix}_recall", "Recall", 4),
-                (f"{prefix}_f1", "F1", 4), (f"{prefix}_fpr", "FPR", 4),
-                (f"{prefix}_recall_at_fpr_0.1%", "Recall@FPR<0,1%", 4)]
+                (f"{prefix}_f1", "F1", 4), (f"{prefix}_fpr", "FPR", 4)]
         return [f"## {title}", "", _fmt(df, cols), ""]
 
     md += table("Качество, тестовая A (50/50), по 3 seed", "A")
     md += table("Качество, тестовая B (5/95), по 3 seed × 10 вариантов", "B")
+    md += ["## Перенос порога с валидации на тест", "",
+           f"Порог подбирался на валидации (максимальный recall при FPR < {100 * C.FPR_MAX:g}%) и без изменений "
+           "применялся к тесту. Ограничение на FPR выполняется на валидации по построению; на тесте фактический "
+           "FPR может отличаться — тестовые файлы появились позже обучающих и валидационных. "
+           f"Recall@FPR<{100 * C.FPR_MAX:g}% (оракул) — recall при пороге, подобранном прямо по тесту: "
+           "сравнение моделей при действительно одинаковом FPR (на практике такой порог недоступен).", "",
+           _fmt(df, [("threshold", "Порог", 4), ("val_fpr", "FPR вал.", 4), ("A_fpr", "FPR тест A", 4),
+                     ("B_fpr", "FPR тест B", 4), ("val_recall", "Recall вал.", 4), ("B_recall", "Recall тест B", 4),
+                     ("B_oracle_recall", f"Recall@FPR<{100 * C.FPR_MAX:g}% тест B (оракул)", 4)]), "",
+           _fpr_noise_note(data), "", "![](fpr_val_vs_test.png)", ""]
     md += ["## Матрицы ошибок (порог из валидации, FPR < 1%)", "",
            "Среднее ± std числа объектов: TN — легитимный распознан верно, FP — ложная тревога, "
            "FN — пропущенное ВПО, TP — обнаруженное ВПО.", "",
            "### Тестовая A (50/50), по 3 seed", "", _cm_table(cm, "A"), "",
            "### Тестовая B (5/95), по 3 seed × 10 вариантов", "", _cm_table(cm, "B"), "",
            "![](confusion_matrices.png)", ""]
+    if fam_res is not None:
+        md += ["## Пропуски (FN) по семействам AVClass", "",
+               "Доля пропущенных файлов семейства (1 − recall), в скобках — среднее число FN. Считается по всем ВПО "
+               "тестового пула (A ∪ B): доля пропусков не зависит от баланса классов, а порог фиксирован. "
+               "Среднее по 3 seed. n (обуч.) — число файлов семейства в обучающей выборке. "
+               "Таблица: fn_by_avclass.csv.", "",
+               markdown_family(fam), "", "![](fn_by_avclass.png)", "",
+               "### Пропуски в зависимости от того, сколько файлов семейства было в обучающей выборке", "",
+               "Проверка гипотезы «модель пропускает семейства, которых не видела при обучении». "
+               "Таблица: fn_by_train_count.csv.", "",
+               markdown_seen(seen), "", "![](fn_by_train_count.png)", ""]
     md += ["## Деградация при переходе 50/50 → 5/95 (A − B)", "",
            _fmt(df, [("drop_pr_auc", "ΔPR-AUC", 4), ("drop_precision", "ΔPrecision", 4)]), ""]
+    methods = sorted(set(",".join(df["memory_method"]).split(",")))
     md += ["## Вычислительная стоимость", "",
+           "### Время и размер", "",
            _fmt(df, [("params", "Параметров", 0), ("model_size_kb", "Размер, КБ", 1),
                      ("epochs_run", "Эпох", 1), ("train_time_total_s", "Обучение, с", 1),
-                     ("epoch_train_time_s", "Эпоха, с", 2), ("train_peak_rss_delta_mb", "ОП обуч., МБ", 1),
+                     ("epoch_train_time_s", "Эпоха, с", 2),
                      ("A_infer_ms_per_object", "Инференс A, мс/объект", 4),
-                     ("B_infer_ms_per_object", "Инференс B, мс/объект", 4),
-                     ("B_infer_peak_rss_delta_mb", "ОП инференса B, МБ", 1)]), ""]
+                     ("B_infer_ms_per_object", "Инференс B, мс/объект", 4)]), "",
+           "### Оперативная память", "",
+           "Замер — прирост пикового RSS процесса над уровнем после загрузки данных; каждое обучение и "
+           "тестирование выполнялось в отдельном процессе, ОП инференса — первый («холодный») прогон "
+           f"до прогрева. Способ замера: {', '.join(methods)} (VmHWM — пик RSS, отслеживаемый ядром Linux; "
+           "polling — опрос RSS каждые 5 мс). Оценка — аналитический объём тензоров (float32): веса, "
+           "градиенты и буферы Adam (16 байт на параметр), плотный входной батч и активации; без накладных "
+           "расходов PyTorch и аллокатора.", "",
+           _fmt(df, [("train_peak_rss_delta_mb", "ОП обуч. (замер), МБ", 1),
+                     ("mem_estimate_train_mb", "ОП обуч. (оценка), МБ", 1),
+                     ("infer_peak_rss_delta_mb", "ОП инференса (замер), МБ", 1),
+                     ("mem_estimate_infer_mb", "ОП инференса (оценка), МБ", 1)]), ""]
 
     boot = C.OUT_DIR / "eval" / "bootstrap.json"
     if boot.exists():

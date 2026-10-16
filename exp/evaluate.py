@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 import torch
-from sklearn.metrics import average_precision_score, confusion_matrix, roc_auc_score, roc_curve
+from sklearn.metrics import average_precision_score, confusion_matrix, roc_auc_score
 
 from . import config as C
 from .model import FusionMLP
@@ -23,11 +23,6 @@ def load_model(data: Prepared, cfg: str, seed: int) -> FusionMLP:
     return model
 
 
-def recall_at_fpr(y, prob, fpr_max) -> float:
-    fpr, tpr, _ = roc_curve(y, prob)
-    return float(tpr[fpr < fpr_max].max())
-
-
 def compute_metrics(y, prob, thr) -> dict:
     pred = (prob >= thr).astype(int)
     tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
@@ -41,24 +36,33 @@ def compute_metrics(y, prob, thr) -> dict:
         "recall": float(recall),
         "f1": float(2 * precision * recall / (precision + recall)) if precision + recall else 0.0,
         "fpr": float(fp / (fp + tn)) if fp + tn else 0.0,
-        "recall_at_fpr_0.1%": recall_at_fpr(y, prob, C.FPR_EXTRA),
         "confusion": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
     }
 
 
+def cold_inference_memory(model, X) -> tuple[float, str]:
+    """Пиковая ОП инференса: первый («холодный») прогон в свежем процессе, до прогрева.
+
+    Замер делается один раз на (модель, seed): после первого прогона аллокатор держит
+    выделенную память и повторные замеры дают ≈ 0. Память инференса зависит от размера
+    батча и модели, а не от размера выборки, поэтому одного замера достаточно.
+    """
+    with PeakMemory() as mem:
+        predict_logits(model, X)
+    return mem.delta_mb, mem.method
+
+
 def timed_inference(model, X) -> tuple[np.ndarray, dict]:
-    """Прогревочные прогоны, затем замер времени и пиковой ОП на всей выборке."""
+    """Прогревочные прогоны, затем замер времени на всей выборке."""
     warm = X[: C.BATCH_SIZE]
     for _ in range(C.WARMUP_RUNS):
         predict_logits(model, warm)
-    with PeakMemory() as mem:
-        t0 = time.perf_counter()
-        logits = predict_logits(model, X)
-        dt = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    logits = predict_logits(model, X)
+    dt = time.perf_counter() - t0
     return sigmoid(logits), {
         "infer_time_total_s": dt,
         "infer_time_per_object_ms": dt / X.shape[0] * 1000,
-        "infer_peak_rss_delta_mb": mem.delta_mb,
         "n_objects": X.shape[0],
     }
 
@@ -69,6 +73,8 @@ def evaluate_one(data: Prepared, cfg: str, seed: int) -> dict:
     Xte, yte = data.matrix("test", cfg), data.y["test"]
 
     out = {"config": cfg, "seed": seed, "threshold": thr}
+    # память — первым делом, пока код инференса в этом процессе ещё не выполнялся
+    out["infer_peak_rss_delta_mb"], out["memory_method"] = cold_inference_memory(model, Xte[data.test_b_idx[0]])
     prob_a, cost_a = timed_inference(model, Xte[data.test_a_idx])
     out["A"] = {**compute_metrics(yte[data.test_a_idx], prob_a, thr), **cost_a}
     out["B"] = []

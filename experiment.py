@@ -63,29 +63,26 @@ def stage_prepare():
 
 
 def stage_train(configs):
-    from exp import prepared
-    from exp.train import train_one
+    from exp import workers
 
-    data = prepared.load()
     for cfg in configs:
         for seed in C.MODEL_SEEDS:
-            log.info("Обучение: %s, seed %d", cfg, seed)
-            train_one(data, cfg, seed)
+            log.info("Обучение: %s, seed %d (отдельный процесс)", cfg, seed)
+            workers.run(workers.train_worker, cfg, seed)
 
 
 def stage_evaluate(configs):
-    from exp import prepared
-    from exp.evaluate import bootstrap, evaluate_one
+    from exp import prepared, workers
+    from exp.evaluate import bootstrap
 
-    data = prepared.load()
     (C.OUT_DIR / "eval").mkdir(parents=True, exist_ok=True)
     for cfg in configs:
         for seed in C.MODEL_SEEDS:
-            log.info("Тестирование: %s, seed %d", cfg, seed)
-            evaluate_one(data, cfg, seed)
+            log.info("Тестирование: %s, seed %d (отдельный процесс)", cfg, seed)
+            workers.run(workers.eval_worker, cfg, seed)
     if set(configs) == set(C.CONFIGS):
         log.info("Bootstrap-ДИ PR-AUC (%d ресэмплов)", C.BOOTSTRAP_ROUNDS)
-        bootstrap(data)
+        bootstrap(prepared.load())
 
 
 def stage_shap_plots():

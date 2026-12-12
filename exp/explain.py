@@ -114,6 +114,8 @@ def explain_all(data: Prepared) -> None:
     top_rows, group_rows, mean_rows = [], [], []
 
     for cfg in C.CONFIGS:
+        if cfg in C.CONCAT_CONFIGS:  # базовая модель для сравнения, SHAP для неё не нужен
+            continue
         log.info("SHAP: %s", cfg)
         start, end, _ = data.config_columns(cfg)
         model = load_model(data, cfg, seed)
@@ -399,6 +401,8 @@ def category_plots_from_saved(data: Prepared) -> None:
     b = data.builder
     rows = []
     for cfg in C.CONFIGS:
+        if cfg in C.CONCAT_CONFIGS:
+            continue
         path = SHAP_DIR / f"values_{cfg}.npz"
         if not path.exists():
             log.warning("Нет %s — сначала запустите этап shap", path)

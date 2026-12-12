@@ -33,6 +33,8 @@ class Prepared:
         if empty:
             raise ValueError(f"Группы без признаков: {empty} — перезапустите этап prepare")
         assert sum(dims.values()) == end - start
+        if cfg in C.CONCAT_CONFIGS:  # одна подсеть на все признаки конфигурации
+            dims = {"all": end - start}
         return start, end, dims
 
     def matrix(self, split: str, cfg: str):

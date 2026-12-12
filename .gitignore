@@ -7,4 +7,5 @@ results
 .vscode
 .python-version
 __pycache__
-
+lit
+Исправления

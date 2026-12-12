@@ -17,8 +17,9 @@ REP_DIR = C.OUT_DIR / "report"
 
 # Фиксированное соответствие «конфигурация — цвет» во всех графиках (категориальная палитра,
 # порядок не меняется); идентичность дублируется маркером и подписью, а не только цветом.
-COLORS = {"headers": "#2a78d6", "strings": "#eb6834", "bytes": "#1baf7a", "api": "#eda100", "fusion": "#4a3aa7"}
-MARKERS = {"headers": "o", "strings": "s", "bytes": "^", "api": "D", "fusion": "*"}
+COLORS = {"headers": "#2a78d6", "strings": "#eb6834", "bytes": "#1baf7a", "api": "#eda100", "fusion": "#4a3aa7",
+          "concat": "#7a7974"}
+MARKERS = {"headers": "o", "strings": "s", "bytes": "^", "api": "D", "fusion": "*", "concat": "P"}
 INK, INK_MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"
 
 QUALITY = ["pr_auc", "roc_auc", "precision", "recall", "f1", "fpr"]
@@ -388,7 +389,7 @@ def make_report() -> None:
     shap_sum = C.OUT_DIR / "shap" / "summary.json"
     if shap_sum.exists():
         s = load_json(shap_sum)
-        singles = df[df.config != "fusion"]
+        singles = df[(df.config != "fusion") & ~df.config.isin(C.CONCAT_CONFIGS)]
         best_single = singles.loc[singles["B_pr_auc_mean"].idxmax(), "config"]
         md += ["## SHAP", "",
                f"- Лучшая одногрупповая конфигурация по PR-AUC на B: **{best_single}**",

@@ -7,7 +7,7 @@ import torch
 from sklearn.metrics import average_precision_score, confusion_matrix, roc_auc_score
 
 from . import config as C
-from .model import FusionMLP
+from .model import FusionMLP, build_model
 from .prepared import Prepared, model_path
 from .train import predict_logits, sigmoid
 from .utils import PeakMemory, load_json, save_json
@@ -17,7 +17,7 @@ log = logging.getLogger("exp")
 
 def load_model(data: Prepared, cfg: str, seed: int) -> FusionMLP:
     _, _, dims = data.config_columns(cfg)
-    model = FusionMLP(dims)
+    model = build_model(cfg, dims)
     model.load_state_dict(torch.load(model_path(cfg, seed), weights_only=True))
     model.eval()
     return model

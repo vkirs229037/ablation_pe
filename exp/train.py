@@ -9,7 +9,7 @@ from sklearn.metrics import average_precision_score, roc_curve
 from torch import nn
 
 from . import config as C
-from .model import FusionMLP, count_parameters, memory_estimate_mb
+from .model import build_model, count_parameters, emb_dim_for, memory_estimate_mb
 from .prepared import Prepared, model_path
 from .utils import PeakMemory, save_json, set_seed
 
@@ -56,7 +56,7 @@ def train_one(data: Prepared, cfg: str, seed: int) -> dict:
     history = {"train_loss": [], "val_loss": [], "val_pr_auc": [], "epoch_train_time_s": []}
 
     with PeakMemory() as mem:
-        model = FusionMLP(dims)
+        model = build_model(cfg, dims)
         opt = torch.optim.Adam(model.parameters(), lr=C.LR)
         best_auc, best_state, best_epoch, bad = -1.0, None, 0, 0
         t_total = time.perf_counter()
@@ -107,7 +107,7 @@ def train_one(data: Prepared, cfg: str, seed: int) -> dict:
         "epoch_train_time_mean_s": float(np.mean(history["epoch_train_time_s"])),
         "train_peak_rss_delta_mb": mem.delta_mb,
         "memory_method": mem.method,
-        **memory_estimate_mb(count_parameters(model)["total"], sum(dims.values()), len(dims)),
+        **memory_estimate_mb(count_parameters(model)["total"], sum(dims.values()), len(dims) * emb_dim_for(cfg)),
         "model_size_bytes": path.stat().st_size,
         "params": count_parameters(model),
         **thr,

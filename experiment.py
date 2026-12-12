@@ -80,7 +80,7 @@ def stage_evaluate(configs):
         for seed in C.MODEL_SEEDS:
             log.info("Тестирование: %s, seed %d (отдельный процесс)", cfg, seed)
             workers.run(workers.eval_worker, cfg, seed)
-    if set(configs) == set(C.CONFIGS):
+    if all((C.OUT_DIR / "eval" / f"prob_{c}_seed{s}.npy").exists() for c in C.CONFIGS for s in C.MODEL_SEEDS):
         log.info("Bootstrap-ДИ PR-AUC (%d ресэмплов)", C.BOOTSTRAP_ROUNDS)
         bootstrap(prepared.load())
 

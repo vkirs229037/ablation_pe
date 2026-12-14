@@ -3,6 +3,7 @@ results
 *.docx
 *.odt
 *.txt
+!requirements.txt
 *.log
 .vscode
 .python-version

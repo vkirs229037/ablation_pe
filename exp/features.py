@@ -1,421 +1,323 @@
-"""Группы признаков, кодирование и масштабирование (раздел «Группы признаков и предобработка»).
+"""Признаки EMBER 2024 (feature version 3): разбиение на 4 группы и предобработка.
 
-Все препроцессоры (OneHotEncoder, MultiLabelBinarizer, топ-20 секций, словари props и
-директорий, StandardScaler) обучаются только на обучающей выборке в fit(); к остальным
-выборкам применяется только transform(). HashingVectorizer обучения не требует.
+Векторизация EMBER выполняется пакетом thrember. Наш код:
+  * читает готовый вектор X_<subset>.dat (2568 признаков EMBER v3);
+  * убирает coff.machine и optional.subsystem и вместо них добавляет OHE
+    (36 + 14 = 50 столбцов), как требует план;
+  * переставляет блоки EMBER в 4 группы: headers, strings, bytes, api;
+  * применяет log1p (для знаковых — sign(x)·log1p(|x|)) к счётчикам,
+    размерам и меткам времени;
+  * обучает StandardScaler только на train.
 
-Столбцы итоговой матрицы идут группами в порядке GROUP_ORDER, поэтому каждая группа —
-непрерывный диапазон столбцов (group_slices). Для каждого столбца хранится его имя
-(feature_names) и исходный признак, из которого он получен (origins) — это нужно для
-агрегации SHAP-значений.
+Итоговая размерность: 2616 = (74-2+50 + 224 + 34 + 33 + 7 + 8 + 88)
++ 177 + (256+256) + (1282+129).
 """
-import logging
-import re
-from collections import Counter
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 import numpy as np
-import pandas as pd
-import scipy.sparse as sp
-from sklearn.feature_extraction.text import HashingVectorizer
-from sklearn.preprocessing import MultiLabelBinarizer, OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from . import config as C
-from .utils import parse_value, to_numeric
 
-log = logging.getLogger("exp")
+# ---------------------------------------------------------------- названия категорий
+# Списки взяты из HeaderFileInfo пакета thrember (EMBER feature version 3).
+MACHINE_TYPES = [
+    "UNKNOWN", "I386", "R3000", "R4000", "R10000", "WCEMIPSV2", "ALPHA", "SH3",
+    "SH3DSP", "SH3E", "SH4", "SH5", "ARM", "THUMB", "ARMNT", "AM33", "POWERPC",
+    "POWERPCFP", "IA64", "MIPS16", "ALPHA64", "AXP64", "MIPSFPU", "MIPSFPU16",
+    "TRICORE", "CEF", "EBC", "RISCV32", "RISCV64", "RISCV128", "LOONGARCH32",
+    "LOONGARCH64", "AMD64", "M32R", "ARM64", "CEE",
+]
+SUBSYSTEM_TYPES = [
+    "UNKNOWN", "NATIVE", "WINDOWS_GUI", "WINDOWS_CUI", "OS2_CUI", "POSIX_CUI",
+    "NATIVE_WINDOWS", "WINDOWS_CE_GUI", "EFI_APPLICATION",
+    "EFI_BOOT_SERVICE_DRIVER", "EFI_RUNTIME_DRIVER", "EFI_ROM", "XBOX",
+    "WINDOWS_BOOT_APPLICATION",
+]
+assert len(MACHINE_TYPES) == C.OHE_MACHINE_CATEGORIES
+assert len(SUBSYSTEM_TYPES) == C.OHE_SUBSYSTEM_CATEGORIES
 
+# Порядок StringExtractor.regex_idxs в thrember — sorted(self._regexes).
+STRING_PATTERN_NAMES = [
+    ".click(", "/EmbeddedFile", "/FlateDecode", "/URI", "/bin/", "/dev/", "/proc/",
+    "/tmp/", "/usr/", "<script", "Invoke-Command", "Invoke-Expression",
+    "Start-process", "base64", "base64string", "btc_wallet", "cache", "certificate",
+    "clipboard", "command", "connect", "cookie", "create", "crypt", "debug", "decode",
+    "delete", "desktop", "directory", "disk", "dos_msg", "download", "email_addr",
+    "encode", "enum", "environment", "exit", "file", "file_path", "ftp", "get",
+    "hidden", "hostname", "html", "http", "http://", "https://", "install", "internet",
+    "ipv4_addr", "ipv6_addr", "javascript", "keyboard", "mac_addr", "memory", "module",
+    "mutex", "onlick", "password", "post", "powershell", "privilege", "process",
+    "registry_key", "remote", "resource", "security", "service", "shell", "snapshot",
+    "system", "thread", "token", "url", "useragent", "wallet", "window",
+]
+assert len(STRING_PATTERN_NAMES) == 77
 
-def identity_analyzer(tokens):
-    """Анализатор HashingVectorizer: список токенов передаётся как есть."""
-    return tokens
-
-
-def _log1p(x: np.ndarray) -> np.ndarray:
-    return np.log1p(np.clip(x, 0, None))
-
-
-# ---------------------------------------------------------------- разбор сложных полей
-# Поддерживаются два формата:
-#   1) оригинальный EMBER (JSON-списки и словари);
-#   2) Tabular EMBER с Kaggle: значения через "|", у имён удалены гласные, например
-#      sections:        ".txt_s_26600|.txt_e_6.53|.txt_vs_26100|.txt_CNT_CD|.txt_MM_XCT|.rsrc_s_..."
-#      datadirectories: "XPRT_TBL_s_0|XPRT_TBL_va_0|MPRT_TBL_s_200|MPRT_TBL_va_35300|..."
-#      imports:         "KRNL32_StFlTm|KRNL32_CmprFlTm|..."  (библиотека_функция)
-#      exports, coff.characteristics, optional.dll_characteristics: "A|B|C";  histogram и др.: "1|2|3"
-def _is_structured(v) -> bool:
-    return isinstance(v, str) and v.lstrip()[:1] in ("[", "{")
-
-
-def _pipe(v) -> list[str]:
-    if not isinstance(v, str):
-        return []
-    return [t for t in v.split("|") if t]
-
-
-# флаги исполняемой и записываемой секции в обоих форматах (в Tabular EMBER гласные удалены)
-EXEC_FLAGS = {"MEM_EXECUTE", "MM_XCT"}
-WRITE_FLAGS = {"MEM_WRITE", "MM_WRT"}
-
-_FIELD_RE = re.compile(r"^(?P<name>.*)_(?P<key>s|e|vs|va)_(?P<val>[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$")
-
-
-def _sections_list(v) -> list[dict]:
-    """Список секций: [{"name", "size", "entropy", "vsize", "props"}, ...]."""
-    if _is_structured(v):
-        obj = parse_value(v)
-        if isinstance(obj, dict):  # формат {"entry": ..., "sections": [...]}
-            obj = obj.get("sections", [])
-        return [s for s in obj if isinstance(s, dict)] if isinstance(obj, list) else []
-    secs: list[dict] = []
-    cur = None
-    for tok in _pipe(v):
-        m = _FIELD_RE.match(tok)
-        if m and m["key"] == "s":  # "<имя>_s_<размер>" начинает новую секцию
-            cur = {"name": m["name"], "size": float(m["val"]), "entropy": 0.0, "vsize": 0.0, "props": []}
-            secs.append(cur)
-        elif cur is None:
-            continue
-        elif m and m["name"] == cur["name"] and m["key"] in ("e", "vs"):
-            cur["entropy" if m["key"] == "e" else "vsize"] = float(m["val"])
-        elif tok.startswith(cur["name"] + "_"):  # флаг props: "<имя>_<флаг>"
-            cur["props"].append(tok[len(cur["name"]) + 1:])
-    return secs
+IMAGE_CHARACTERISTICS = [
+    "RELOCS_STRIPPED", "EXECUTABLE_IMAGE", "LINE_NUMS_STRIPPED", "LOCAL_SYMS_STRIPPED",
+    "AGGRESIVE_WS_TRIM", "LARGE_ADDRESS_AWARE", "16BIT_MACHINE", "BYTES_REVERSED_LO",
+    "32BIT_MACHINE", "DEBUG_STRIPPED", "REMOVABLE_RUN_FROM_SWAP", "NET_RUN_FROM_SWAP",
+    "SYSTEM", "DLL", "UP_SYSTEM_ONLY", "BYTES_REVERSED_HI",
+]
+DLL_CHARACTERISTICS = [
+    "HIGH_ENTROPY_VA", "DYNAMIC_BASE", "FORCE_INTEGRITY", "NX_COMPAT", "NO_ISOLATION",
+    "NO_SEH", "NO_BIND", "APPCONTAINER", "WDM_DRIVER", "GUARD_CF",
+    "TERMINAL_SERVER_AWARE",
+]
+DOS_MEMBERS = [
+    "e_magic", "e_cblp", "e_cp", "e_crlc", "e_cparhdr", "e_minalloc", "e_maxalloc",
+    "e_ss", "e_sp", "e_csum", "e_ip", "e_cs", "e_lfarlc", "e_ovno", "e_oemid",
+    "e_oeminfo", "e_lfanew",
+]
+DATA_DIRECTORY_NAMES = [
+    "EXPORT", "IMPORT", "RESOURCE", "EXCEPTION", "SECURITY", "BASERELOC", "DEBUG",
+    "COPYRIGHT", "GLOBALPTR", "TLS", "LOAD_CONFIG", "BOUND_IMPORT", "IAT",
+    "DELAY_IMPORT", "COM_DESCRIPTOR", "RESERVED",
+]
 
 
-def _datadirs_list(v) -> list[dict]:
-    """Список директорий: [{"name", "size", "virtual_address"}, ...]."""
-    if _is_structured(v):
-        obj = parse_value(v)
-        return [d for d in obj if isinstance(d, dict) and "name" in d] if isinstance(obj, list) else []
-    dirs: dict[str, dict] = {}
-    for tok in _pipe(v):
-        m = _FIELD_RE.match(tok)
-        if m and m["key"] in ("s", "va"):
-            d = dirs.setdefault(m["name"], {"name": m["name"], "size": 0.0, "virtual_address": 0.0})
-            d["size" if m["key"] == "s" else "virtual_address"] = float(m["val"])
-    return list(dirs.values())
+def _header_names() -> list[str]:
+    """Имена 74 признаков HeaderFileInfo в порядке thrember."""
+    names = [
+        "header.coff.timestamp", "header.coff.number_of_sections",
+        "header.coff.number_of_symbols", "header.coff.sizeof_optional_header",
+        "header.coff.pointer_to_symbol_table", "header.coff.machine",
+        "header.optional.subsystem", "header.optional.major_image_version",
+        "header.optional.minor_image_version", "header.optional.major_linker_version",
+        "header.optional.minor_linker_version",
+        "header.optional.major_operating_system_version",
+        "header.optional.minor_operating_system_version",
+        "header.optional.major_subsystem_version", "header.optional.minor_subsystem_version",
+        "header.optional.sizeof_code", "header.optional.sizeof_headers",
+        "header.optional.sizeof_image", "header.optional.sizeof_initialized_data",
+        "header.optional.sizeof_uninitialized_data", "header.optional.sizeof_stack_reserve",
+        "header.optional.sizeof_stack_commit", "header.optional.sizeof_heap_reserve",
+        "header.optional.sizeof_heap_commit", "header.optional.address_of_entrypoint",
+        "header.optional.base_of_code", "header.optional.image_base",
+        "header.optional.section_alignment", "header.optional.checksum",
+        "header.optional.number_of_rvas_and_sizes",
+    ]
+    names += [f"header.coff.characteristics.{x}" for x in IMAGE_CHARACTERISTICS]
+    names += [f"header.optional.dll_characteristics.{x}" for x in DLL_CHARACTERISTICS]
+    names += [f"header.dos.{x}" for x in DOS_MEMBERS]
+    assert len(names) == 74
+    return names
 
 
-def _str_list(v) -> list[str]:
-    if _is_structured(v):
-        obj = parse_value(v)
-        return [str(t) for t in obj] if isinstance(obj, (list, tuple)) else []
-    return _pipe(v)
+def _original_names() -> list[str]:
+    """Имена всех 2568 столбцов исходного вектора EMBER v3."""
+    names: list[str] = []
+    names += ["general.size", "general.entropy", "general.is_pe"]
+    names += [f"general.start_byte_{i}" for i in range(4)]
+    names += [f"histogram.{i}" for i in range(256)]
+    names += [f"byteentropy.{i}" for i in range(256)]
+    names += ["strings.numstrings", "strings.avlength", "strings.printables"]
+    names += [f"strings.printabledist.{i}" for i in range(96)]
+    names += ["strings.entropy"]
+    names += [f"strings.{x}" for x in STRING_PATTERN_NAMES]
+    names += _header_names()
+    names += [
+        "section.n_sections", "section.n_zero_size", "section.n_empty_name",
+        "section.n_rx", "section.n_w", "section.max_entropy", "section.min_entropy",
+        "section.max_size_ratio", "section.min_size_ratio", "section.max_vsize_ratio",
+        "section.min_vsize_ratio",
+    ]
+    for block in ("section_sizes", "section_vsize", "section_entropy",
+                  "section_characteristics"):
+        names += [f"section.{block}_hash.{i}" for i in range(50)]
+    names += [f"section.entry_name_hash.{i}" for i in range(10)]
+    names += ["section.overlay_size", "section.overlay_size_ratio", "section.overlay_entropy"]
+    names += ["imports.length_imports", "imports.length_libraries"]
+    names += [f"imports.libraries_hash.{i}" for i in range(256)]
+    names += [f"imports.functions_hash.{i}" for i in range(1024)]
+    names += ["exports.length"]
+    names += [f"exports.hash.{i}" for i in range(128)]
+    for d in DATA_DIRECTORY_NAMES:
+        names += [f"datadirectories.{d}.size", f"datadirectories.{d}.virtual_address"]
+    names += ["datadirectories.has_relocs", "datadirectories.has_dynamic_relocs"]
+    names += ["richheader.number_of_pairs"]
+    names += [f"richheader.hash.{i}" for i in range(32)]
+    names += [
+        "authenticode.num_certs", "authenticode.self_signed",
+        "authenticode.empty_program_name", "authenticode.no_countersigner",
+        "authenticode.parse_error", "authenticode.chain_max_depth",
+        "authenticode.latest_signing_time", "authenticode.signing_time_diff",
+    ]
+    names += [f"pefilewarnings.flag.{i}" for i in range(87)]
+    names += ["pefilewarnings.count"]
+    assert len(names) == C.EXPECTED_DIM, len(names)
+    return names
 
 
-def _import_tokens(v) -> list[str]:
-    """Токен импорта — пара библиотека+функция («kernel32.dll:Sleep» или «KRNL32_Slp» в Tabular EMBER)."""
-    if _is_structured(v):
-        obj = parse_value(v)
-        if isinstance(obj, dict):
-            return [f"{str(lib).lower()}:{fn}" for lib, fns in obj.items() for fn in (fns or [])]
-        return [str(t) for t in obj] if isinstance(obj, (list, tuple)) else []
-    return _pipe(v)
+@dataclass
+class FeatureLayout:
+    """Соответствие между исходным вектором EMBER v3 и итоговой матрицей."""
+    original_dim: int
+    dim: int
+    keep_idx: np.ndarray          # исходные индексы в итоговом порядке без OHE
+    ohe_position: int             # позиция вставки OHE (конец блока headers)
+    group_slices: dict[str, tuple[int, int]]
+    feature_names: list[str]
+    log_mask_parts: np.ndarray    # длина len(keep_idx), какие столбцы log1p
+    machine_categories: list[str]
+    subsystem_categories: list[str]
 
 
-_NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+def _sign_log1p(x: np.ndarray) -> np.ndarray:
+    return np.sign(x) * np.log1p(np.abs(x))
 
 
-def _parse_numbers(v) -> np.ndarray:
-    """Числовой список из строки любого вида: "[1, 2, 3]", "[1 2 3]" (repr numpy), "1;2;3" и т.п."""
-    if isinstance(v, (list, tuple, np.ndarray)):
-        return np.asarray(v, dtype=np.float64)
-    if not isinstance(v, str):
-        return np.zeros(0)
-    return np.array(_NUM_RE.findall(v), dtype=np.float64)
+def _log_mask_original() -> np.ndarray:
+    """Какие столбцы EMBER v3 являются счётчиками/размерами/метками времени.
+
+    Не масштабируются log1p: нормированные гистограммы (histogram,
+    byteentropy, printabledist), бинарные флаги, версии, отношения и энтропии.
+    Для хешированных признаков (могут быть отрицательными из-за alternate_sign)
+    применяется sign(x)·log1p(|x|).
+    """
+    m = np.zeros(C.EXPECTED_DIM, dtype=bool)
+    # general
+    m[0] = True                                          # size
+    # histogram (7:263) и byteentropy (263:519) — нормированные распределения
+    # strings: numstrings, avlength, printables, string_counts; printabledist и entropy — нет
+    m[[519, 520, 521]] = True
+    m[619:696] = True
+    # header: timestamp, counts, sizes, pointers, addresses, DOS-поля; версии и флаги — нет
+    m[[696, 697, 698, 699, 700]] = True
+    m[711:726] = True                                    # sizes, addresses, checksum, rvas
+    m[726:753] = False                                   # флаги image/dll characteristics
+    m[753:770] = True                                    # DOS header
+    # section: счётчики general, хеши размеров/энтропии/флагов/имени, overlay size
+    m[770:775] = True
+    m[781:992] = True                                    # sizes/vsize/entropy/char/entry + overlay.size
+    # imports: длины, хеши библиотек и функций
+    m[994:2276] = True
+    # exports: длина и хеш
+    m[2276:2405] = True
+    # datadirectories: размеры и виртуальные адреса; has_relocs/has_dynamic_relocs — флаги
+    m[2405:2437] = True
+    # richheader: число пар и хеши
+    m[2439:2472] = True
+    # authenticode: num_certs, chain_max_depth, latest_signing_time, signing_time_diff
+    m[[2472, 2477, 2478, 2479]] = True
+    # pefilewarnings: 87 флагов + count
+    m[2567] = True
+    return m
 
 
-def _num_list(v, length: int) -> np.ndarray:
-    arr = _parse_numbers(v)[:length]
-    out = np.zeros(length, dtype=np.float64)
-    out[: len(arr)] = arr
-    return out
+def build_layout() -> FeatureLayout:
+    machine_idx = C.COFF_MACHINE_IDX
+    subsystem_idx = C.OPTIONAL_SUBSYSTEM_IDX
+    names = _original_names()
+    log_orig = _log_mask_original()
+
+    # Группа 1 (headers): general, header (без двух категорий), section,
+    # datadirectories, richheader, authenticode, pefilewarnings.
+    headers = (
+        list(range(0, 7))
+        + [i for i in range(696, 770) if i not in (machine_idx, subsystem_idx)]
+        + list(range(770, 994))
+        + list(range(2405, 2439))
+        + list(range(2439, 2472))
+        + list(range(2472, 2480))
+        + list(range(2480, 2568))
+    )
+    assert len(headers) == 466
+    strings = list(range(519, 696))
+    bytes_ = list(range(7, 519))                 # histogram + byteentropy
+    api = list(range(994, 2405))                # imports + exports
+    keep_idx = np.asarray(headers + strings + bytes_ + api, dtype=np.int64)
+    assert len(keep_idx) == 2566
+
+    ohe_names = [f"header.coff.machine={x}" for x in MACHINE_TYPES]
+    ohe_names += [f"header.optional.subsystem={x}" for x in SUBSYSTEM_TYPES]
+    assert len(ohe_names) == 50
+
+    # OHE вставляется в конец группы headers.
+    ohe_position = len(headers)
+    feature_names = [names[i] for i in keep_idx[:ohe_position]] + ohe_names + [
+        names[i] for i in keep_idx[ohe_position:]
+    ]
+    assert len(feature_names) == 2616
+
+    group_slices = {
+        "headers": (0, ohe_position + 50),
+        "strings": (ohe_position + 50, ohe_position + 50 + 177),
+        "bytes": (ohe_position + 50 + 177, ohe_position + 50 + 177 + 512),
+        "api": (ohe_position + 50 + 177 + 512, ohe_position + 50 + 177 + 512 + 1411),
+    }
+    assert group_slices["api"][1] == 2616
+    assert group_slices["headers"][1] - group_slices["headers"][0] == 516
+
+    return FeatureLayout(
+        original_dim=C.EXPECTED_DIM,
+        dim=2616,
+        keep_idx=keep_idx,
+        ohe_position=ohe_position,
+        group_slices=group_slices,
+        feature_names=feature_names,
+        log_mask_parts=log_orig[keep_idx],
+        machine_categories=MACHINE_TYPES,
+        subsystem_categories=SUBSYSTEM_TYPES,
+    )
 
 
-class FeatureBuilder:
-    def __init__(self, columns):
-        self.col = self._resolve_columns(list(columns))
+class Preprocessor:
+    """OHE двух категориальных признаков + log1p + StandardScaler (fit на train)."""
 
-    # ------------------------------------------------------------ поиск столбцов
-    @staticmethod
-    def _resolve_columns(columns: list[str]) -> dict[str, str]:
-        names = (C.HEADER_NUMERIC + C.HEADER_CATEGORICAL
-                 + C.HEADER_FLAGS + [C.HEADER_SECTIONS, C.HEADER_DATADIRS]
-                 + C.STRINGS_NUMERIC + [C.STRINGS_DIST] + C.BYTES_LISTS
-                 + [C.API_IMPORTS, C.API_EXPORTS])
-        found, problems = {}, []
-        for name in names:
-            if name in C.COLUMN_ALIASES:
-                found[name] = C.COLUMN_ALIASES[name]
-            elif name in columns:
-                found[name] = name
-            else:
-                cand = [c for c in columns if c.endswith("." + name) or c.endswith("_" + name)]
-                if len(cand) == 1:
-                    found[name] = cand[0]
-                else:
-                    problems.append(f"{name}: кандидаты {cand or 'не найдены'}")
-        if problems:
-            raise KeyError("Не удалось однозначно найти столбцы (укажите COLUMN_ALIASES в config.py):\n  "
-                           + "\n  ".join(problems))
-        renamed = {k: v for k, v in found.items() if k != v}
-        if renamed:
-            log.info("Сопоставление столбцов: %s", renamed)
-        return found
+    def __init__(self, layout: FeatureLayout):
+        self.layout = layout
+        self.ohe = OneHotEncoder(
+            categories=[np.arange(C.OHE_MACHINE_CATEGORIES), np.arange(C.OHE_SUBSYSTEM_CATEGORIES)],
+            handle_unknown="ignore", sparse_output=False, dtype=np.float32,
+        )
+        self.scaler = StandardScaler()
 
-    def _get(self, df, name):
-        return df[self.col[name]]
+    def _codes(self, X_src, rows: np.ndarray) -> np.ndarray:
+        machine = np.asarray(X_src[rows, C.COFF_MACHINE_IDX], dtype=np.int32)
+        subsystem = np.asarray(X_src[rows, C.OPTIONAL_SUBSYSTEM_IDX], dtype=np.int32)
+        return np.column_stack([machine, subsystem])
 
-    # ------------------------------------------------------------ fit
-    def fit(self, df: pd.DataFrame) -> "FeatureBuilder":
-        y = df[C.LABEL_COL].to_numpy()
-
-        # One-hot для одиночных строковых признаков
-        cats = self._categorical_frame(df)
-        self.ohe = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=C.OHE_MIN_FREQUENCY,
-                                 sparse_output=True, dtype=np.float32).fit(cats)
-
-        # MultiLabelBinarizer для наборов флагов (coff.characteristics, optional.dll_characteristics)
-        self.mlb = {}
-        for name in C.HEADER_FLAGS:
-            self.mlb[name] = MultiLabelBinarizer(sparse_output=True).fit(
-                [_str_list(v) for v in self._get(df, name)])
-            log.info("Флаги %s (%d): %s", name, len(self.mlb[name].classes_), list(self.mlb[name].classes_))
-
-        # Секции: топ-K имён (по числу файлов, где имя встречается), словарь props
-        name_cnt, props_cnt = Counter(), Counter()
-        for v in self._get(df, C.HEADER_SECTIONS):
-            secs = _sections_list(v)
-            name_cnt.update({str(s.get("name", "")) for s in secs})
-            for s in secs:
-                props_cnt.update(s.get("props") or [])
-        if not name_cnt:
-            raise ValueError(f"Признак 'sections' не распознан ни в одной строке. Пример: "
-                             f"{str(self._get(df, C.HEADER_SECTIONS).iloc[0])[:300]!r}")
-        self.top_sections = [n for n, _ in name_cnt.most_common(C.TOP_SECTIONS)]
-        self.props_vocab = [p for p, _ in props_cnt.most_common()]
-        log.info("Топ-%d секций: %s", C.TOP_SECTIONS, self.top_sections)
-        log.info("Возможные значения props (%d): %s", len(self.props_vocab), self.props_vocab)
-
-        # Директории: словарь имён из обучающей выборки (в PE их 15)
-        dd_names: dict[str, None] = {}
-        for v in self._get(df, C.HEADER_DATADIRS):
-            for d in _datadirs_list(v):
-                dd_names.setdefault(str(d["name"]), None)
-        self.datadir_names = list(dd_names)
-        if not self.datadir_names:
-            raise ValueError(f"Признак 'datadirectories' не распознан. Пример: "
-                             f"{str(self._get(df, C.HEADER_DATADIRS).iloc[0])[:300]!r}")
-        if len(self.datadir_names) != 15:
-            log.warning("Найдено %d директорий вместо 15: %s", len(self.datadir_names), self.datadir_names)
-
-        # Длины числовых списков
-        # Длины числовых списков: проверяются по обучающей выборке, иначе группа может
-        # молча оказаться пустой (так было бы, если формат строки не распознан)
-        self.list_len = {}
-        for name in C.BYTES_LISTS + [C.STRINGS_DIST]:
-            col = self._get(df, name)
-            lens = np.array([len(_parse_numbers(v)) for v in col.head(2000)])
-            expected = C.LIST_LENGTHS[name]
-            bad = float(np.mean(lens != expected))
-            if bad > 0.01:
-                sample = next((v for v in col.head(2000) if isinstance(v, str)), col.iloc[0])
-                raise ValueError(
-                    f"Признак '{name}': ожидалось {expected} чисел в строке, но у {bad:.0%} объектов длина другая "
-                    f"(встречаются длины {sorted(set(lens.tolist()))[:10]}). Пример значения: {str(sample)[:300]!r}")
-            self.list_len[name] = expected
-        log.info("Числовые списки распознаны: %s", self.list_len)
-
-        self.hash_imports = HashingVectorizer(n_features=C.HASH_IMPORTS, analyzer=identity_analyzer,
-                                              alternate_sign=False, norm=None, dtype=np.float32)
-        self.hash_exports = HashingVectorizer(n_features=C.HASH_EXPORTS, analyzer=identity_analyzer,
-                                              alternate_sign=False, norm=None, dtype=np.float32)
-
-        # Немасштабированная матрица train -> StandardScaler(with_mean=False)
-        X_raw = self._build(df, record_names=True)
-        self.scaler = StandardScaler(with_mean=False).fit(X_raw)
-        self.hash_reverse = self._hash_reverse_table(df, y)
-        log.info("Признаков всего: %d; по группам: %s", X_raw.shape[1],
-                 {g: e - s for g, (s, e) in self.group_slices.items()})
-        return self
-
-    # ------------------------------------------------------------ transform
-    def transform(self, df: pd.DataFrame) -> sp.csr_matrix:
-        X = self.scaler.transform(self._build(df, record_names=False))
-        return sp.csr_matrix(X, dtype=np.float32)
-
-    # ------------------------------------------------------------ сборка матрицы
-    def _categorical_frame(self, df):
-        return pd.DataFrame({n: self._get(df, n).fillna("<NA>").astype(str) for n in C.HEADER_CATEGORICAL})
-
-    def _build(self, df: pd.DataFrame, record_names: bool) -> sp.csr_matrix:
-        blocks, names, origins, slices = [], [], [], {}
-        start = 0
-        for group in C.GROUP_ORDER:
-            g_blocks = getattr(self, f"_group_{group}")(df)
-            for mat, n, o in g_blocks:
-                blocks.append(sp.csr_matrix(mat, dtype=np.float32))
-                names += n
-                origins += o
-            end = start + sum(b.shape[1] for b in blocks[len(blocks) - len(g_blocks):])
-            slices[group] = (start, end)
-            start = end
-        if record_names:
-            self.feature_names, self.origins, self.group_slices = names, origins, slices
-        return sp.hstack(blocks, format="csr", dtype=np.float32)
-
-    def _group_headers(self, df):
-        out = []
-        # числовые скаляры (+ log(1+x) для размеров и счётчиков)
-        num = np.column_stack([
-            _log1p(to_numeric(self._get(df, n))) if n in C.HEADER_LOG else to_numeric(self._get(df, n))
-            for n in C.HEADER_NUMERIC])
-        out.append((num, list(C.HEADER_NUMERIC), list(C.HEADER_NUMERIC)))
-
-        # one-hot
-        ohe = self.ohe.transform(self._categorical_frame(df))
-        ohe_names = list(self.ohe.get_feature_names_out(C.HEADER_CATEGORICAL))
-        # имена выходных столбцов OneHotEncoder имеют вид "<признак>_<значение>"
-        ohe_orig = [next(f for f in C.HEADER_CATEGORICAL if n.startswith(f + "_")) for n in ohe_names]
-        out.append((ohe, ohe_names, ohe_orig))
-
-        # наборы флагов (неизвестные в train флаги отбрасываются)
-        for name in C.HEADER_FLAGS:
-            mlb = self.mlb[name]
-            known = set(mlb.classes_)
-            flags = [[t for t in _str_list(v) if t in known] for v in self._get(df, name)]
-            out.append((mlb.transform(flags), [f"{name}={c}" for c in mlb.classes_], [name] * len(mlb.classes_)))
-
-        out.append(self._sections_block(df))
-        out.append(self._datadirs_block(df))
+    def encode_chunk(self, X_src, rows: np.ndarray) -> np.ndarray:
+        """log1p + OHE для одного chunk; возвращает (n, 2616) float32."""
+        raw = np.asarray(X_src[rows], dtype=np.float32)
+        parts = raw[:, self.layout.keep_idx]            # копия нужных столбцов
+        m = self.layout.log_mask_parts
+        x = parts[:, m]
+        parts[:, m] = _sign_log1p(x)
+        ohe = self.ohe.transform(self._codes(X_src, rows))
+        pos = self.layout.ohe_position
+        out = np.empty((len(rows), self.layout.dim), dtype=np.float32)
+        out[:, :pos] = parts[:, :pos]
+        out[:, pos:pos + ohe.shape[1]] = ohe
+        out[:, pos + ohe.shape[1]:] = parts[:, pos:]
         return out
 
-    def _sections_block(self, df):
-        top = {n: i for i, n in enumerate(self.top_sections)}
-        props = {p: j for j, p in enumerate(self.props_vocab)}
-        P = len(self.props_vocab)
-        per = 4 + P  # size, vsize, entropy, count, флаги props
-        n_top = len(self.top_sections) * per
-        names = []
-        for n in self.top_sections:
-            names += [f"{n}_size", f"{n}_vsize", f"{n}_entropy", f"{n}_count"] + [f"{n}_{p}" for p in self.props_vocab]
-        names += ["other_sections_count", "other_sections_size", "other_sections_max_entropy",
-                  "other_sections_exec_write", "sections_count", "sections_max_entropy", "sections_mean_entropy"]
-        M = np.zeros((len(df), n_top + 7), dtype=np.float64)
-        for r, v in enumerate(self._get(df, C.HEADER_SECTIONS)):
-            secs = _sections_list(v)
-            seen = set()
-            ents = []
-            o_cnt = o_size = 0.0
-            o_ent = 0.0
-            o_xw = 0.0
-            for s in secs:
-                name = str(s.get("name", ""))
-                ent = float(s.get("entropy") or 0.0)
-                size = float(s.get("size") or 0.0)
-                pr = s.get("props") or []
-                ents.append(ent)
-                if name in top:
-                    base = top[name] * per
-                    M[r, base + 3] += 1  # {имя}_count
-                    if name not in seen:  # в {имя}_* — первая секция с этим именем
-                        seen.add(name)
-                        M[r, base + 0] = _log1p(np.array(size))
-                        M[r, base + 1] = _log1p(np.array(float(s.get("vsize") or 0.0)))
-                        M[r, base + 2] = ent
-                        for p in pr:
-                            if p in props:
-                                M[r, base + 4 + props[p]] = 1.0
-                        continue
-                # секции не из топ-20 и повторы имён -> «прочие»
-                o_cnt += 1
-                o_size += size
-                o_ent = max(o_ent, ent)
-                if set(pr) & EXEC_FLAGS and set(pr) & WRITE_FLAGS:
-                    o_xw = 1.0
-            M[r, n_top:n_top + 4] = [o_cnt, _log1p(np.array(o_size)), o_ent, o_xw]
-            M[r, n_top + 4:] = [len(secs), max(ents) if ents else 0.0, np.mean(ents) if ents else 0.0]
-        # log(1+x) для счётчиков
-        for i in range(len(self.top_sections)):
-            M[:, i * per + 3] = _log1p(M[:, i * per + 3])
-        M[:, n_top] = _log1p(M[:, n_top])
-        M[:, n_top + 4] = _log1p(M[:, n_top + 4])
-        return M, names, [C.HEADER_SECTIONS] * len(names)
+    def fit(self, X_src, rows: np.ndarray, chunk_size: int = C.PREP_CHUNK_SIZE) -> "Preprocessor":
+        """Обучить OHE и StandardScaler только на строках train."""
+        self.ohe.fit(self._codes(X_src, rows))
+        for i in range(0, len(rows), chunk_size):
+            self.scaler.partial_fit(self.encode_chunk(X_src, rows[i:i + chunk_size]))
+        assert self.scaler.n_features_in_ == self.layout.dim
+        return self
 
-    def _datadirs_block(self, df):
-        idx = {n: i for i, n in enumerate(self.datadir_names)}
-        M = np.zeros((len(df), 2 * len(idx)), dtype=np.float64)
-        for r, v in enumerate(self._get(df, C.HEADER_DATADIRS)):
-            for d in _datadirs_list(v):
-                if str(d.get("name")) in idx:
-                    i = idx[str(d["name"])]
-                    M[r, 2 * i] = float(d.get("size") or 0)
-                    M[r, 2 * i + 1] = float(d.get("virtual_address") or 0)
-        names = [f"{n}_{k}" for n in self.datadir_names for k in ("size", "virtual_address")]
-        return _log1p(M), names, [C.HEADER_DATADIRS] * len(names)
+    def transform_to_memmap(self, specs, path, chunk_size: int = C.PREP_CHUNK_SIZE) -> int:
+        """Записать стандартизованные признаки в .npy.
 
-    def _distribution(self, df, name):
-        L = self.list_len[name]
-        M = np.vstack([_num_list(v, L) for v in self._get(df, name)]) if len(df) else np.zeros((0, L))
-        if C.NORMALIZE_DISTRIBUTIONS:
-            s = M.sum(axis=1, keepdims=True)
-            M = np.divide(M, s, out=np.zeros_like(M), where=s > 0)
-        return M, [f"{name}_{i}" for i in range(L)], [name] * L
-
-    def _group_strings(self, df):
-        num = np.column_stack([
-            _log1p(to_numeric(self._get(df, n))) if n in C.STRINGS_LOG else to_numeric(self._get(df, n))
-            for n in C.STRINGS_NUMERIC])
-        return [(num, list(C.STRINGS_NUMERIC), list(C.STRINGS_NUMERIC)),
-                self._distribution(df, C.STRINGS_DIST)]
-
-    def _group_bytes(self, df):
-        return [self._distribution(df, n) for n in C.BYTES_LISTS]
-
-    def _group_api(self, df):
-        imp = self.hash_imports.transform([_import_tokens(v) for v in self._get(df, C.API_IMPORTS)])
-        exp = self.hash_exports.transform([_str_list(v) for v in self._get(df, C.API_EXPORTS)])
-        imp.data = np.log1p(imp.data)
-        exp.data = np.log1p(exp.data)
-        return [(imp, [f"imports#{i}" for i in range(C.HASH_IMPORTS)], [C.API_IMPORTS] * C.HASH_IMPORTS),
-                (exp, [f"exports#{i}" for i in range(C.HASH_EXPORTS)], [C.API_EXPORTS] * C.HASH_EXPORTS)]
-
-    # ------------------------------------------------------------ обратная таблица хеширования
-    def _hash_reverse_table(self, df, y) -> dict:
-        """столбец -> [(токен, число файлов ВПО, число легитимных файлов), ...] по обучающей выборке."""
-        table = {}
-        for feat, vec, parse in [(C.API_IMPORTS, self.hash_imports, _import_tokens),
-                                 (C.API_EXPORTS, self.hash_exports, _str_list)]:
-            cnt = {0: Counter(), 1: Counter()}
-            for v, label in zip(self._get(df, feat), y):
-                cnt[int(label)].update(set(parse(v)))
-            tokens = sorted(set(cnt[0]) | set(cnt[1]))
-            if not tokens:
-                if feat == C.API_IMPORTS:  # импорты есть почти у всех PE-файлов: пусто = формат не распознан
-                    raise ValueError(f"Признак 'imports' не распознан. Пример: {str(self._get(df, feat).iloc[0])[:300]!r}")
-                log.warning("В обучающей выборке нет ни одного токена '%s'", feat)
-                table[feat] = {}
-                continue
-            buckets = vec.transform([[t] for t in tokens]).tocsr().indices  # ровно один столбец на токен
-            by_bucket: dict[int, list] = {}
-            for t, b in zip(tokens, buckets):
-                by_bucket.setdefault(int(b), []).append((t, cnt[1][t], cnt[0][t]))
-            for b in by_bucket:
-                by_bucket[b].sort(key=lambda x: -(x[1] + x[2]))
-            table[feat] = by_bucket
-        return table
-
-    def column_label(self, j: int) -> str:
-        """Читаемое имя столбца; для хешированных — доминирующий токен или список при коллизии."""
-        name = self.feature_names[j]
-        if "#" not in name:
-            return name
-        feat, b = name.split("#")
-        entries = self.hash_reverse.get(feat, {}).get(int(b), [])
-        if not entries:
-            return f"{name} (нет токенов в train)"
-        total = sum(m + n for _, m, n in entries)
-        top_t, m, n = entries[0]
-        if total and (m + n) / total >= 0.8:  # один токен даёт ≥80% вхождений в столбец
-            return f"{feat}[{top_t}]"
-        return f"{feat}[{' | '.join(t for t, _, _ in entries[:3])}{' | …' if len(entries) > 3 else ''}]"
+        specs — список пар (X_src, rows), строки идут в порядке specs.
+        """
+        n = sum(len(rows) for _, rows in specs)
+        mm = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32,
+                                       shape=(n, self.layout.dim))
+        offset = 0
+        for X_src, rows in specs:
+            for i in range(0, len(rows), chunk_size):
+                x = self.scaler.transform(self.encode_chunk(X_src, rows[i:i + chunk_size]))
+                mm[offset:offset + len(x)] = x
+                offset += len(x)
+        mm.flush()
+        del mm
+        assert offset == n
+        return n

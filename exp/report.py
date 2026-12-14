@@ -1,4 +1,6 @@
-"""Сводная таблица, графики потерь, компромисс «время — качество», итоговый отчёт."""
+"""Сводные таблицы и графики по плану эксперимента."""
+from __future__ import annotations
+
 import logging
 
 import matplotlib
@@ -8,21 +10,25 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from sklearn.metrics import precision_recall_curve  # noqa: E402
 
 from . import config as C  # noqa: E402
+from . import families  # noqa: E402
+from .prepared import Prepared, load  # noqa: E402
 from .utils import load_json  # noqa: E402
 
 log = logging.getLogger("exp")
 REP_DIR = C.OUT_DIR / "report"
 
-# Фиксированное соответствие «конфигурация — цвет» во всех графиках (категориальная палитра,
-# порядок не меняется); идентичность дублируется маркером и подписью, а не только цветом.
-COLORS = {"headers": "#2a78d6", "strings": "#eb6834", "bytes": "#1baf7a", "api": "#eda100", "fusion": "#4a3aa7",
-          "concat": "#7a7974"}
-MARKERS = {"headers": "o", "strings": "s", "bytes": "^", "api": "D", "fusion": "*", "concat": "P"}
+COLORS = {
+    "headers": "#2a78d6", "strings": "#eb6834", "bytes": "#1baf7a",
+    "api": "#eda100", "fusion": "#4a3aa7", "concat": "#7a7974",
+    C.BASELINE_NAME: "#111111",
+}
+MARKERS = {"headers": "o", "strings": "s", "bytes": "^", "api": "D",
+           "fusion": "*", "concat": "P", C.BASELINE_NAME: "X"}
 INK, INK_MUTED, GRID = "#0b0b0b", "#52514e", "#e4e3df"
-
-QUALITY = ["pr_auc", "roc_auc", "precision", "recall", "f1", "fpr"]
+QUALITY = ["roc_auc", "pr_auc", "recall", "fpr", "precision", "recall_at_fpr"]
 
 
 def _style(ax):
@@ -37,366 +43,382 @@ def _style(ax):
 
 def _ms(values) -> tuple[float, float]:
     a = np.asarray(values, dtype=float)
+    if len(a) == 0:
+        return float("nan"), float("nan")
     return float(a.mean()), float(a.std(ddof=1)) if len(a) > 1 else 0.0
 
 
-_TEST_IDX = None
+def available_models() -> list[str]:
+    out = []
+    for model in C.ALL_MODELS:
+        ok = True
+        for s in C.MODEL_SEEDS:
+            tp = C.OUT_DIR / "train" / f"{model}_seed{s}.json"
+            ep = C.OUT_DIR / "eval" / f"{model}_seed{s}.json"
+            if not tp.exists() or not ep.exists():
+                ok = False
+                break
+            tr, ev = load_json(tp), load_json(ep)
+            # Отсекаем старые результаты EMBER 2018: у них другой набор полей.
+            if "calibration_fpr" not in tr or "challenge" not in ev:
+                ok = False
+                break
+        if ok:
+            out.append(model)
+        else:
+            log.warning("Нет актуальных результатов для %s — модель исключена из отчёта", model)
+    return out
 
 
-def _test_indices():
-    """Метки тестового пула и индексы выборок A и B (без загрузки матриц признаков)."""
-    global _TEST_IDX
-    if _TEST_IDX is None:
-        prep = C.OUT_DIR / "prepared"
-        b = np.load(prep / "test_b_idx.npz")
-        _TEST_IDX = (np.load(prep / "y_test.npy"), np.load(prep / "test_a_idx.npy"),
-                     [b[f"arr_{i}"] for i in range(len(b.files))])
-    return _TEST_IDX
-
-
-def _recall_at_fpr(y, prob, fpr_max) -> float:
-    from sklearn.metrics import roc_curve
-
-    fpr, tpr, _ = roc_curve(y, prob)
-    return float(tpr[fpr < fpr_max].max())
-
-
-def collect() -> pd.DataFrame:
-    """Одна строка на конфигурацию; для каждой метрики — среднее и std.
-
-    A: по 3 seed. B: по всем парам (seed × вариант выборки B), т.е. по 30 значениям.
-    """
+def collect(data: Prepared, models: list[str]) -> pd.DataFrame:
     rows = []
-    for cfg in C.CONFIGS:
-        tr = [load_json(C.OUT_DIR / "train" / f"{cfg}_seed{s}.json") for s in C.MODEL_SEEDS]
-        ev = [load_json(C.OUT_DIR / "eval" / f"{cfg}_seed{s}.json") for s in C.MODEL_SEEDS]
-        row = {"config": cfg}
+    for model in models:
+        tr = [load_json(C.OUT_DIR / "train" / f"{model}_seed{s}.json") for s in C.MODEL_SEEDS]
+        ev = [load_json(C.OUT_DIR / "eval" / f"{model}_seed{s}.json") for s in C.MODEL_SEEDS]
+        row = {"model": model}
 
         def put(name, vals):
             row[f"{name}_mean"], row[f"{name}_std"] = _ms(vals)
 
-        for m in QUALITY:
-            put(f"A_{m}", [e["A"][m] for e in ev])
-            put(f"B_{m}", [b[m] for e in ev for b in e["B"]])
-        # деградация при переходе 50/50 -> 5/95 (по seed: A минус среднее по вариантам B)
-        for m in ("pr_auc", "precision"):
-            put(f"drop_{m}", [e["A"][m] - np.mean([b[m] for b in e["B"]]) for e in ev])
-        put("train_time_total_s", [t["train_time_total_s"] for t in tr])
-        put("epoch_train_time_s", [t["epoch_train_time_mean_s"] for t in tr])
-        put("epochs_run", [t["epochs_run"] for t in tr])
-        put("train_peak_rss_delta_mb", [t["train_peak_rss_delta_mb"] for t in tr])
-        put("params", [t["params"]["total"] for t in tr])
-        put("model_size_kb", [t["model_size_bytes"] / 1024 for t in tr])
-        put("A_infer_ms_per_object", [e["A"]["infer_time_per_object_ms"] for e in ev])
+        for set_name, prefix in (("A", "A"), ("B", "B"), ("challenge", "C")):
+            for m in QUALITY + ["pr_auc_baseline"]:
+                if set_name == "A":
+                    vals = [e["A"][m] for e in ev]
+                elif set_name == "challenge":
+                    vals = [e["challenge"][m] for e in ev]
+                else:
+                    vals = [b[m] for e in ev for b in e["B"]]
+                put(f"{prefix}_{m}", vals)
+
         put("B_infer_ms_per_object", [b["infer_time_per_object_ms"] for e in ev for b in e["B"]])
-        # ОП инференса: один «холодный» замер на (модель, seed) в отдельном процессе
-        put("infer_peak_rss_delta_mb", [e.get("infer_peak_rss_delta_mb", np.nan) for e in ev])
-        put("mem_estimate_train_mb", [t.get("mem_estimate_train_mb", np.nan) for t in tr])
-        put("mem_estimate_infer_mb", [t.get("mem_estimate_infer_mb", np.nan) for t in tr])
-        row["memory_method"] = ",".join(sorted({x.get("memory_method", "?") for x in tr + ev}))
+        put("A_infer_ms_per_object", [e["A"]["infer_time_per_object_ms"] for e in ev])
+        put("C_infer_ms_per_object", [e["challenge"]["infer_time_per_object_ms"] for e in ev])
+        put("A_infer_time_total_s", [e["A"]["infer_time_total_s"] for e in ev])
+        put("C_infer_time_total_s", [e["challenge"]["infer_time_total_s"] for e in ev])
+        put("B_infer_time_total_s", [b["infer_time_total_s"] for e in ev for b in e["B"]])
+        put("infer_peak_ram_mb", [e["infer_peak_ram_mb"] for e in ev])
+        put("infer_peak_vram_mb", [e["infer_peak_vram_mb"] for e in ev])
+        put("train_time_total_s", [t["train_time_total_s"] for t in tr])
+        put("epoch_time_mean_s", [t.get("epoch_time_mean_s", np.nan) for t in tr])
+        put("train_peak_ram_mb", [t["train_peak_ram_mb"] for t in tr])
+        put("train_peak_vram_mb", [t["train_peak_vram_mb"] for t in tr])
+        put("model_size_kb", [t["model_size_bytes"] / 1024 for t in tr])
+        put("params", [t.get("params", {}).get("total", np.nan) for t in tr])
         put("threshold", [t["threshold"] for t in tr])
-        # перенос порога: FPR и recall на валидации (где порог подбирался) против теста
-        put("val_fpr", [t["val_fpr"] for t in tr])
-        put("val_recall", [t["val_recall"] for t in tr])
-        # «оракульный» recall при FPR < 1%, порог подобран прямо по тесту: сравнение моделей
-        # при действительно одинаковом FPR (на тесте фактический FPR у моделей разный)
-        y, a_idx, b_idx = _test_indices()
-        probs = [np.load(C.OUT_DIR / "eval" / f"prob_{cfg}_seed{s}.npy") for s in C.MODEL_SEEDS]
-        put("A_oracle_recall", [_recall_at_fpr(y[a_idx], p[a_idx], C.FPR_MAX) for p in probs])
-        put("B_oracle_recall", [_recall_at_fpr(y[b], p[b], C.FPR_MAX) for p in probs for b in b_idx])
+        put("calibration_fpr", [t["calibration_fpr"] for t in tr])
+        put("calibration_recall", [t["calibration_recall"] for t in tr])
+        for m in ("pr_auc", "recall", "fpr", "precision"):
+            put(f"A_minus_B_{m}", [e["A"][m] - np.mean([b[m] for b in e["B"]]) for e in ev])
+        row["device"] = ",".join(sorted({t.get("device", "?") for t in tr}))
         rows.append(row)
     return pd.DataFrame(rows)
 
 
 def _fmt(df: pd.DataFrame, cols: list[tuple[str, str, int]]) -> str:
-    """Markdown-таблица «среднее ± std»."""
-    head = "| Конфигурация | " + " | ".join(t for _, t, _ in cols) + " |"
+    head = "| Модель | " + " | ".join(c[1] for c in cols) + " |"
     sep = "|---" * (len(cols) + 1) + "|"
     lines = [head, sep]
     for _, r in df.iterrows():
-        cells = [f"{r[c + '_mean']:.{d}f} ± {r[c + '_std']:.{d}f}" for c, _, d in cols]
-        lines.append(f"| {r['config']} | " + " | ".join(cells) + " |")
+        cells = []
+        for col in cols:
+            c, _, d = col[:3]
+            scale = col[3] if len(col) > 3 else 1.0
+            m, s = r.get(c + "_mean"), r.get(c + "_std")
+            if pd.isna(m) or pd.isna(s):
+                cells.append("—")
+            else:
+                cells.append(f"{m * scale:.{d}f} ± {s * scale:.{d}f}")
+        lines.append(f"| {r['model']} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
-def plot_losses() -> None:
-    fig, axes = plt.subplots(1, len(C.CONFIGS), figsize=(4 * len(C.CONFIGS), 3.4), sharey=True)
-    for ax, cfg in zip(axes, C.CONFIGS):
-        for s in C.MODEL_SEEDS:
+def _quality_table(df: pd.DataFrame, prefix: str) -> str:
+    cols = [(f"{prefix}_roc_auc", "ROC-AUC", 4), (f"{prefix}_pr_auc", "PR-AUC", 4),
+            (f"{prefix}_recall", "Recall", 4), (f"{prefix}_fpr", "FPR, %", 2, 100.0),
+            (f"{prefix}_precision", "Precision", 4),
+            (f"{prefix}_recall_at_fpr", "Recall@FPR≤1%", 4)]
+    return _fmt(df, cols)
+
+
+def plot_losses(models: list[str]) -> None:
+    for cfg in C.CONFIGS:
+        if cfg not in models:
+            continue
+        fig, ax = plt.subplots(figsize=(7, 4))
+        palette = ["#2a78d6", "#eb6834", "#1baf7a"]
+        for i, s in enumerate(C.MODEL_SEEDS):
             h = load_json(C.OUT_DIR / "train" / f"{cfg}_seed{s}.json")["history"]
             ep = np.arange(1, len(h["train_loss"]) + 1)
-            ax.plot(ep, h["train_loss"], color=COLORS[cfg], lw=2, alpha=0.9,
-                    label="train" if s == C.MODEL_SEEDS[0] else None)
-            ax.plot(ep, h["val_loss"], color=COLORS[cfg], lw=2, ls="--", alpha=0.9,
-                    label="val" if s == C.MODEL_SEEDS[0] else None)
-        ax.set_title(cfg, color=INK, fontsize=11)
+            col = palette[i % len(palette)]
+            ax.plot(ep, h["train_loss"], color=col, lw=1.8, label=f"seed {s} train")
+            ax.plot(ep, h["val_loss"], color=col, lw=1.8, ls="--", label=f"seed {s} val")
+        ax.set_title(cfg, color=INK)
         ax.set_xlabel("эпоха", color=INK_MUTED)
+        ax.set_ylabel("BCE loss", color=INK_MUTED)
         _style(ax)
-        ax.legend(frameon=False, fontsize=9)
-    axes[0].set_ylabel("BCE loss", color=INK_MUTED)
-    fig.suptitle(f"Потери на обучении и валидации ({len(C.MODEL_SEEDS)} seed)", color=INK)
+        ax.legend(frameon=False, fontsize=8)
+        fig.tight_layout()
+        fig.savefig(REP_DIR / f"loss_{cfg}.png", dpi=150)
+        plt.close(fig)
+
+
+def _mean_prob(model: str, seed: int, path: str) -> np.ndarray:
+    return np.load(C.OUT_DIR / "eval" / f"{path}_{model}_seed{seed}.npy")
+
+
+def plot_pr_curves(data: Prepared, models: list[str]) -> None:
+    sets = [
+        ("A (50/50)", data.test_a_idx, "prob_test", data.y["test"]),
+        ("B (5/95, вариант 0)", data.test_b_idx[0], "prob_test", data.y["test"]),
+        ("challenge (5/95)", np.arange(len(data.y["challenge"])), "prob_challenge", data.y["challenge"]),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.4), squeeze=False)
+    for ax, (title, idx, path, y_all) in zip(axes.ravel(), sets):
+        y = y_all[idx]
+        for model in models:
+            probs = [_mean_prob(model, s, path) for s in C.MODEL_SEEDS]
+            p = np.mean([pr[idx] for pr in probs], axis=0)
+            precision, recall, _ = precision_recall_curve(y, p)
+            ax.plot(recall, precision, color=COLORS[model], lw=1.6, label=model)
+        ax.axhline(y.mean(), color=INK_MUTED, lw=1, ls="--", label=f"baseline {y.mean():.3f}")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_xlabel("полнота (recall)", color=INK_MUTED)
+        ax.set_ylabel("precision", color=INK_MUTED)
+        ax.set_title(title, color=INK)
+        _style(ax)
+        ax.legend(frameon=False, fontsize=7, loc="lower left")
+    fig.suptitle("PR-кривые (среднее по 3 seed; для B — вариант 0)", color=INK)
     fig.tight_layout()
-    fig.savefig(REP_DIR / "loss_curves.png", dpi=150)
+    fig.savefig(REP_DIR / "pr_curves.png", dpi=150)
     plt.close(fig)
 
 
 def plot_tradeoff(df: pd.DataFrame) -> None:
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
     for _, r in df.iterrows():
-        cfg = r["config"]
-        ax.errorbar(r["B_infer_ms_per_object_mean"], r["B_pr_auc_mean"],
-                    xerr=r["B_infer_ms_per_object_std"], yerr=r["B_pr_auc_std"],
-                    fmt=MARKERS[cfg], color=COLORS[cfg], ms=9, elinewidth=1.2, capsize=3,
-                    markeredgecolor="white", markeredgewidth=1.5)
-        ax.annotate(cfg, (r["B_infer_ms_per_object_mean"], r["B_pr_auc_mean"]),
-                    textcoords="offset points", xytext=(8, 6), fontsize=9, color=INK)
+        model = r["model"]
+        ax.errorbar(r["B_infer_ms_per_object_mean"], r["B_recall_mean"],
+                    xerr=r["B_infer_ms_per_object_std"], yerr=r["B_recall_std"],
+                    fmt=MARKERS[model], color=COLORS[model], ms=9, elinewidth=1.1,
+                    capsize=3, markeredgecolor="white", markeredgewidth=1.2)
+        ax.annotate(model, (r["B_infer_ms_per_object_mean"], r["B_recall_mean"]),
+                    textcoords="offset points", xytext=(8, 5), fontsize=9, color=INK)
     ax.set_xscale("log")
-    # Подписи засечек — обычные десятичные числа (1, 2, 5 × 10^k), без mathtext:
-    # стандартный формат логарифмической оси пишет их как LaTeX ("$\mathdefault{2\times10^{-3}}$")
     ax.xaxis.set_major_locator(LogLocator(base=10, subs=(1.0, 2.0, 5.0)))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     ax.xaxis.set_minor_formatter(NullFormatter())
     ax.set_xlabel("время инференса на объект, мс (лог. шкала)", color=INK_MUTED)
-    ax.set_ylabel("PR-AUC на выборке B (5/95)", color=INK_MUTED)
-    ax.set_title("Компромисс «качество — стоимость»", color=INK)
+    ax.set_ylabel("полнота (recall) на B", color=INK_MUTED)
+    ax.set_title("Компромисс «время инференса — полнота»", color=INK)
     _style(ax)
     fig.tight_layout()
-    fig.savefig(REP_DIR / "tradeoff_time_vs_prauc.png", dpi=150)
+    fig.savefig(REP_DIR / "tradeoff_time_vs_recall.png", dpi=150)
     plt.close(fig)
 
 
-CM_KEYS = ["tn", "fp", "fn", "tp"]
-
-
-def _fpr_noise_note(split_info: dict) -> str:
-    """Стандартная ошибка оценки FPR ≈ ограничения: чтобы отличить сдвиг от случайного разброса."""
-    p = C.FPR_MAX
-    n_val = round(split_info["val_size"] * (1 - split_info["val_malware_share"]))
-    n_b = round(split_info["test_b_size"] * (1 - split_info["test_b_malware_share"]))
-    se = lambda n: 100 * np.sqrt(p * (1 - p) / n)  # noqa: E731
-    return (f"Легитимных файлов: на валидации {n_val}, в тесте B {n_b}. Стандартная ошибка оценки FPR "
-            f"на уровне {100 * p:g}%: ±{se(n_val):.2f} п.п. на валидации и ±{se(n_b):.2f} п.п. на тесте B — "
-            "расхождение больше нескольких таких ошибок не объясняется случайным разбросом.")
-
-
-def plot_fpr_shift(df: pd.DataFrame) -> None:
-    """FPR на валидации (где выбран порог) и на тесте: сдвиг при переносе порога на более поздние файлы."""
-    fig, ax = plt.subplots(figsize=(7.5, 4.2))
-    cfgs = list(df["config"])
-    for i, r in df.reset_index(drop=True).iterrows():
-        c = COLORS[r["config"]]
-        v, t = 100 * r["val_fpr_mean"], 100 * r["B_fpr_mean"]
-        ax.plot([i, i], [v, t], color=c, lw=2, zorder=1)
-        ax.errorbar(i, v, yerr=100 * r["val_fpr_std"], fmt="o", ms=8, mfc="white", mec=c, mew=2,
-                    color=c, capsize=3, zorder=2, label="валидация (подбор порога)" if i == 0 else None)
-        ax.errorbar(i, t, yerr=100 * r["B_fpr_std"], fmt="o", ms=8, color=c, mec="white", mew=1.5,
-                    capsize=3, zorder=3, label="тест B" if i == 0 else None)
-        ax.annotate(f"{t:.2f}%", (i, t), textcoords="offset points", xytext=(10, 0), va="center",
-                    fontsize=8, color=INK)
-    ax.axhline(100 * C.FPR_MAX, color=INK_MUTED, lw=1, ls="--")
-    ax.text(-0.45, 100 * C.FPR_MAX, f"ограничение {100 * C.FPR_MAX:g}%", va="bottom", ha="left",
-            fontsize=8, color=INK_MUTED)
-    ax.set_xticks(range(len(cfgs)), cfgs)
-    ax.set_xlim(-0.5, len(cfgs) - 0.3)
-    ax.set_ylim(bottom=0)
-    ax.set_ylabel("FPR, %", color=INK_MUTED)
-    ax.set_title("FPR при пороге из валидации: валидация против теста", color=INK)
-    _style(ax)
-    ax.grid(axis="x", visible=False)
-    from matplotlib.lines import Line2D  # маркеры легенды — нейтральным цветом, цвет несёт конфигурация
-    handles = [Line2D([], [], ls="", marker="o", ms=8, mfc="white", mec=INK_MUTED, mew=2,
-                      label="валидация (подбор порога)"),
-               Line2D([], [], ls="", marker="o", ms=8, color=INK_MUTED, label="тест B")]
-    ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.0, 1.0))
-    fig.tight_layout()
-    fig.savefig(REP_DIR / "fpr_val_vs_test.png", dpi=150)
-    plt.close(fig)
-
-
-def collect_confusion() -> pd.DataFrame:
-    """Матрицы ошибок при пороге из валидации: среднее и std числа объектов в каждой ячейке.
-
-    A — по 3 seed; B — по 3 seed × 10 вариантов выборки B.
-    """
-    rows = []
-    for cfg in C.CONFIGS:
-        ev = [load_json(C.OUT_DIR / "eval" / f"{cfg}_seed{s}.json") for s in C.MODEL_SEEDS]
-        for test_set, recs in [("A", [e["A"] for e in ev]), ("B", [b for e in ev for b in e["B"]])]:
-            row = {"set": test_set, "config": cfg}
-            for k in CM_KEYS:
-                row[f"{k}_mean"], row[f"{k}_std"] = _ms([r["confusion"][k] for r in recs])
-            rows.append(row)
-    return pd.DataFrame(rows)
-
-
-def plot_confusion(cm: pd.DataFrame) -> None:
-    """Сетка 2 × 5: строки — тестовые выборки A и B, столбцы — конфигурации.
-
-    В ячейке — среднее число объектов и доля от истинного класса (доля по строке),
-    цвет — та же доля: при дисбалансе 5/95 сырые числа по классам несопоставимы,
-    а доли по строкам — это recall (нижняя строка) и FPR / 1 − FPR (верхняя).
-    """
-    from matplotlib.colors import LinearSegmentedColormap
-
-    cmap = LinearSegmentedColormap.from_list("seq_blue", ["#f4f8fd", "#2a78d6", "#0d3a73"])
-    sets = [s for s in ("A", "B") if s in set(cm["set"])]
-    cfgs = list(C.CONFIGS)
-    fig, axes = plt.subplots(len(sets), len(cfgs), figsize=(2.6 * len(cfgs), 2.7 * len(sets) + 0.6),
-                             squeeze=False)
-    titles = {"A": "тестовая A (50/50)", "B": "тестовая B (5/95)"}
-    for i, s in enumerate(sets):
-        for j, cfg in enumerate(cfgs):
-            ax = axes[i, j]
-            r = cm[(cm["set"] == s) & (cm["config"] == cfg)].iloc[0]
-            counts = np.array([[r["tn_mean"], r["fp_mean"]], [r["fn_mean"], r["tp_mean"]]])
-            share = counts / counts.sum(axis=1, keepdims=True).clip(min=1e-12)
-            ax.imshow(share, cmap=cmap, vmin=0, vmax=1)
-            for a in range(2):
-                for b in range(2):
-                    n = counts[a, b]
-                    txt = f"{n:.0f}" if n >= 100 else f"{n:.1f}"
-                    ax.text(b, a, f"{txt}\n{share[a, b]:.1%}", ha="center", va="center", fontsize=9,
-                            color="white" if share[a, b] > 0.55 else INK)
-            ax.set_xticks([0, 1], ["легит.", "ВПО"], fontsize=8, color=INK_MUTED)
-            ax.set_yticks([0, 1], ["легит.", "ВПО"], fontsize=8, color=INK_MUTED)
-            ax.tick_params(length=0)
-            for sp_ in ax.spines.values():
-                sp_.set_visible(False)
-            if i == 0:
-                ax.set_title(cfg, color=INK, fontsize=11)
-            if i == len(sets) - 1:
-                ax.set_xlabel("предсказано", color=INK_MUTED, fontsize=9)
-            if j == 0:
-                ax.set_ylabel(f"{titles[s]}\nистинный класс", color=INK_MUTED, fontsize=9)
-    fig.suptitle("Матрицы ошибок при пороге из валидации (среднее число объектов; доля от истинного класса)",
-                 color=INK, fontsize=11)
-    fig.tight_layout()
-    fig.savefig(REP_DIR / "confusion_matrices.png", dpi=150)
-    plt.close(fig)
-
-
-def _cm_table(cm: pd.DataFrame, test_set: str) -> str:
-    lines = ["| Конфигурация | TN | FP | FN | TP |", "|---|---|---|---|---|"]
-    for _, r in cm[cm["set"] == test_set].iterrows():
-        cells = [f"{r[k + '_mean']:.1f} ± {r[k + '_std']:.1f}" for k in CM_KEYS]
-        lines.append(f"| {r['config']} | " + " | ".join(cells) + " |")
+def _family_table(fam: pd.DataFrame, models: list[str]) -> str:
+    n = fam.drop_duplicates("family").set_index("family")["n_malware"]
+    piv = fam.pivot(index="family", columns="model", values="miss_rate_mean")
+    cols = [m for m in models if m in piv.columns]
+    lines = ["| Семейство | n | " + " | ".join(cols) + " |",
+             "|---|---|" + "---|" * len(cols)]
+    for f in piv.index:
+        vals = []
+        for m in cols:
+            v = piv.at[f, m]
+            vals.append("—" if pd.isna(v) else f"{v:.1%}")
+        lines.append(f"| {f} | {int(n[f])} | " + " | ".join(vals) + " |")
     return "\n".join(lines)
+
+
+def _shap_section() -> list[str]:
+    top = C.OUT_DIR / "shap" / "top_features.csv"
+    groups = C.OUT_DIR / "shap" / "group_contributions.csv"
+    summary = C.OUT_DIR / "shap" / "summary.json"
+    if not top.exists() or not groups.exists() or not summary.exists():
+        return []
+    s = load_json(summary)
+    if "best_other_config" not in s or "check_additivity" not in s:
+        log.warning("SHAP-файлы старого формата — раздел SHAP пропущен")
+        return []
+    md = ["## SHAP", "",
+          f"- Лучшая (кроме fusion) конфигурация: **{s['best_other_config']}** "
+          f"({s['best_other_metric']}).",
+          f"- Объяснение на challenge, seed {s['model_seed']}, фон {s['background_size']} "
+          f"объектов; аддитивность SHAP проверялась: **{'да' if s['check_additivity'] else 'нет'}**.",
+          f"- До {s['max_per_category']} объектов каждой категории; топ-{s['top_n']} признаков.",
+          ""]
+    t = pd.read_csv(top)
+    for cfg in ["fusion", s["best_other_config"]]:
+        for cat in ("TP", "FP"):
+            d = t[(t.config == cfg) & (t.category == cat)].sort_values("rank")
+            if d.empty:
+                continue
+            md += [f"### {cfg}, {cat} (n = {int(d.n_objects.iloc[0])})", "",
+                   "| Ранг | Признак | mean abs SHAP | mean SHAP |", "|---|---|---|---|"]
+            for _, r in d.iterrows():
+                md.append(f"| {int(r['rank'])} | {r['feature']} | {r['mean_abs_shap']:.4f} | "
+                          f"{r['mean_shap']:+.4f} |")
+            md.append("")
+    g = pd.read_csv(groups)
+    piv = g.pivot(index="category", columns="group", values="share")
+    md += ["### fusion: доли групп по категориям", "",
+           "| Категория | " + " | ".join(C.GROUP_ORDER) + " |",
+           "|---|" + "---|" * len(C.GROUP_ORDER)]
+    for cat in ["TP", "TN", "FP", "FN"]:
+        if cat in piv.index:
+            md.append(f"| {cat} | " + " | ".join(f"{piv.at[cat, c]:.3f}" for c in C.GROUP_ORDER) + " |")
+    md += ["", "![](../shap/plots/beeswarm_fusion.png)", ""]
+    return md
 
 
 def make_report() -> None:
     REP_DIR.mkdir(parents=True, exist_ok=True)
-    df = collect()
+    data = load()
+    models = available_models()
+    if not models:
+        raise RuntimeError("Нет результатов обучения/оценки — сначала выполните train и evaluate")
+    df = collect(data, models)
     df.to_csv(REP_DIR / "summary.csv", index=False)
-    cm = collect_confusion()
-    cm.to_csv(REP_DIR / "confusion.csv", index=False)
-    plot_losses()
+
+    plot_losses(models)
+    plot_pr_curves(data, models)
     plot_tradeoff(df)
-    plot_confusion(cm)
-    plot_fpr_shift(df)
 
-    from .families import (fn_by_family, markdown_family, markdown_seen, plot_fn_by_family,
-                           plot_fn_by_seen)
-    fam_res = fn_by_family()
-    if fam_res is not None:
-        fam, seen = fam_res
-        fam.to_csv(REP_DIR / "fn_by_avclass.csv", index=False)
-        seen.to_csv(REP_DIR / "fn_by_train_count.csv", index=False)
-        plot_fn_by_family(fam, REP_DIR / "fn_by_avclass.png")
-        plot_fn_by_seen(seen, REP_DIR / "fn_by_train_count.png")
+    fam = families.compute(data, models)
+    fam.to_csv(REP_DIR / "families.csv", index=False)
 
-    env = load_json(C.OUT_DIR / "environment.json")
-    data = load_json(C.OUT_DIR / "prepared" / "split_info.json")
+    env_path = C.OUT_DIR / "environment.json"
+    env = load_json(env_path) if env_path.exists() else {}
     md = ["# Результаты эксперимента", ""]
-    md += ["## Среда", "", f"- CPU: {env['cpu']} ({env['cpu_physical_cores']} физ. / "
-           f"{env['cpu_logical_cores']} лог. ядер), ОП {env['ram_total_gb']} ГБ",
-           f"- ОС: {env['os']}; Python {env['python']}; потоков PyTorch: {env['torch_threads']}",
-           "- Версии: " + ", ".join(f"{k} {v}" for k, v in env["versions"].items()), ""]
-    md += ["## Данные", ""] + [f"- {k}: {v}" for k, v in data.items()] + [""]
+    if env:
+        md += ["## Среда", "",
+               f"- CPU: {env.get('cpu')} ({env.get('cpu_physical_cores')} физ. / "
+               f"{env.get('cpu_logical_cores')} лог. ядер), ОП {env.get('ram_total_gb')} ГБ",
+               f"- ОС: {env.get('os')}; Python {env.get('python')}; потоков PyTorch: "
+               f"{env.get('torch_threads')}; CUDA: {env.get('cuda_available')}",
+               f"- GPU: {env.get('gpu', 'нет')} ({env.get('gpu_memory_gb', '—')} ГБ)",
+               "- Версии: " + ", ".join(f"{k} {v}" for k, v in env.get("versions", {}).items()), ""]
+    md += ["## Данные", ""]
+    for k, v in data.info.items():
+        if isinstance(v, (str, int, float)):
+            md.append(f"- {k}: {v}")
+    md += ["", f"- Размерность итогового вектора: {data.layout.dim}; "
+           f"по группам: { {g: b - a for g, (a, b) in data.layout.group_slices.items()} }", ""]
 
-    def table(title, prefix):
-        cols = [(f"{prefix}_pr_auc", "PR-AUC", 4), (f"{prefix}_roc_auc", "ROC-AUC", 4),
-                (f"{prefix}_precision", "Precision", 4), (f"{prefix}_recall", "Recall", 4),
-                (f"{prefix}_f1", "F1", 4), (f"{prefix}_fpr", "FPR", 4)]
-        return [f"## {title}", "", _fmt(df, cols), ""]
+    for title, prefix in (("A (50/50)", "A"), ("B (5/95, 10 вариантов)", "B"),
+                          ("challenge (5/95)", "C")):
+        md += [f"## Качество: {title}", "", _quality_table(df, prefix), "",
+               f"PR-AUC baseline (доля ВПО): {df[f'{prefix}_pr_auc_baseline_mean'].iloc[0]:.4f}.", ""]
+    md += ["Recall@FPR≤1% — полнота при пороге, подобранном по самому тестовому набору "
+           "при FPR≤1% (диагностическая характеристика для сравнения моделей при одинаковом FPR).", ""]
 
-    md += table("Качество, тестовая A (50/50), по 3 seed", "A")
-    md += table("Качество, тестовая B (5/95), по 3 seed × 10 вариантов", "B")
-    md += ["## Перенос порога с валидации на тест", "",
-           f"Порог подбирался на валидации (максимальный recall при FPR < {100 * C.FPR_MAX:g}%) и без изменений "
-           "применялся к тесту. Ограничение на FPR выполняется на валидации по построению; на тесте фактический "
-           "FPR может отличаться — тестовые файлы появились позже обучающих и валидационных. "
-           f"Recall@FPR<{100 * C.FPR_MAX:g}% (оракул) — recall при пороге, подобранном прямо по тесту: "
-           "сравнение моделей при действительно одинаковом FPR (на практике такой порог недоступен).", "",
-           _fmt(df, [("threshold", "Порог", 4), ("val_fpr", "FPR вал.", 4), ("A_fpr", "FPR тест A", 4),
-                     ("B_fpr", "FPR тест B", 4), ("val_recall", "Recall вал.", 4), ("B_recall", "Recall тест B", 4),
-                     ("B_oracle_recall", f"Recall@FPR<{100 * C.FPR_MAX:g}% тест B (оракул)", 4)]), "",
-           _fpr_noise_note(data), "", "![](fpr_val_vs_test.png)", ""]
-    md += ["## Матрицы ошибок (порог из валидации, FPR < 1%)", "",
-           "Среднее ± std числа объектов: TN — легитимный распознан верно, FP — ложная тревога, "
-           "FN — пропущенное ВПО, TP — обнаруженное ВПО.", "",
-           "### Тестовая A (50/50), по 3 seed", "", _cm_table(cm, "A"), "",
-           "### Тестовая B (5/95), по 3 seed × 10 вариантов", "", _cm_table(cm, "B"), "",
-           "![](confusion_matrices.png)", ""]
-    if fam_res is not None:
-        md += ["## Пропуски (FN) по семействам AVClass", "",
-               "Доля пропущенных файлов семейства (1 − recall), в скобках — среднее число FN. Считается по всем ВПО "
-               "тестового пула (A ∪ B): доля пропусков не зависит от баланса классов, а порог фиксирован. "
-               "Среднее по 3 seed. n (обуч.) — число файлов семейства в обучающей выборке. "
-               "Таблица: fn_by_avclass.csv.", "",
-               markdown_family(fam), "", "![](fn_by_avclass.png)", "",
-               "### Пропуски в зависимости от того, сколько файлов семейства было в обучающей выборке", "",
-               "Проверка гипотезы «модель пропускает семейства, которых не видела при обучении». "
-               "Таблица: fn_by_train_count.csv.", "",
-               markdown_seen(seen), "", "![](fn_by_train_count.png)", ""]
-    md += ["## Деградация при переходе 50/50 → 5/95 (A − B)", "",
-           _fmt(df, [("drop_pr_auc", "ΔPR-AUC", 4), ("drop_precision", "ΔPrecision", 4)]), ""]
-    methods = sorted(set(",".join(df["memory_method"]).split(",")))
+    md += ["## Порог", "",
+           "Порог выбран на неделях 47-52 (50/50): максимальная полнота при FPR ≤ 1%.", "",
+           _fmt(df, [("threshold", "Порог", 4),
+                     ("calibration_fpr", "FPR калибровки, %", 2, 100.0),
+                     ("calibration_recall", "Recall калибровки", 4)]), ""]
+
+    md += ["## Изменение при переходе A → B", "",
+           "Δ = A − B (отрицательное значение — ухудшение на B); "
+           "для B использованы все 10 вариантов.", "",
+           _fmt(df, [("A_pr_auc", "PR-AUC A", 4), ("B_pr_auc", "PR-AUC B", 4),
+                     ("A_minus_B_pr_auc", "Δ PR-AUC", 4),
+                     ("A_recall", "Recall A", 4), ("B_recall", "Recall B", 4),
+                     ("A_minus_B_recall", "Δ Recall", 4),
+                     ("A_fpr", "FPR A, %", 2, 100.0),
+                     ("B_fpr", "FPR B, %", 2, 100.0),
+                     ("A_minus_B_fpr", "Δ FPR, п.п.", 2, 100.0)]), ""]
+    ci_path = C.OUT_DIR / "eval" / "recall_ci.json"
+    if ci_path.exists():
+        ci_doc = load_json(ci_path)
+        ci = ci_doc["models"]
+        ci_models = [m for m in models if m in ci]
+        md += ["### Полнота с bootstrap 95% ДИ", "",
+               "| Модель | A | 95% ДИ | B | 95% ДИ | challenge | 95% ДИ |",
+               "|---|---|---|---|---|---|---|"]
+        for model in ci_models:
+            r = ci[model]
+            md.append(
+                f"| {model} | {r['A']['recall']:.4f} | "
+                f"[{r['A']['ci95'][0]:.4f}; {r['A']['ci95'][1]:.4f}] | "
+                f"{r['B']['recall']:.4f} | "
+                f"[{r['B']['ci95'][0]:.4f}; {r['B']['ci95'][1]:.4f}] | "
+                f"{r['challenge']['recall']:.4f} | "
+                f"[{r['challenge']['ci95'][0]:.4f}; {r['challenge']['ci95'][1]:.4f}] |")
+        md += ["", "### Разности полноты с bootstrap 95% ДИ", "",
+               "| Модель | A − B | 95% ДИ | B − challenge | 95% ДИ |",
+               "|---|---|---|---|---|"]
+        for model in ci_models:
+            r = ci[model]
+            md.append(
+                f"| {model} | {r['A_minus_B']['diff']:+.4f} | "
+                f"[{r['A_minus_B']['ci95'][0]:+.4f}; {r['A_minus_B']['ci95'][1]:+.4f}] | "
+                f"{r['B_minus_challenge']['diff']:+.4f} | "
+                f"[{r['B_minus_challenge']['ci95'][0]:+.4f}; {r['B_minus_challenge']['ci95'][1]:+.4f}] |")
+        md += ["", f"Bootstrap: {ci_doc['rounds']} ресэмплов; {ci_doc['method']}.", ""]
+
     md += ["## Вычислительная стоимость", "",
+           "Пиковая RAM — пиковый RSS процесса (VmHWM), VRAM — пиковая память CUDA, "
+           "выделенная PyTorch. LightGBM baseline использует официальные параметры "
+           "EMBER 2024 (по умолчанию device_type=cpu; см. LGBM_DEVICE).", "",
            "### Время и размер", "",
            _fmt(df, [("params", "Параметров", 0), ("model_size_kb", "Размер, КБ", 1),
-                     ("epochs_run", "Эпох", 1), ("train_time_total_s", "Обучение, с", 1),
-                     ("epoch_train_time_s", "Эпоха, с", 2),
-                     ("A_infer_ms_per_object", "Инференс A, мс/объект", 4),
-                     ("B_infer_ms_per_object", "Инференс B, мс/объект", 4)]), "",
-           "### Оперативная память", "",
-           "Замер — прирост пикового RSS процесса над уровнем после загрузки данных; каждое обучение и "
-           "тестирование выполнялось в отдельном процессе, ОП инференса — первый («холодный») прогон "
-           f"до прогрева. Способ замера: {', '.join(methods)} (VmHWM — пик RSS, отслеживаемый ядром Linux; "
-           "polling — опрос RSS каждые 5 мс). Оценка — аналитический объём тензоров (float32): веса, "
-           "градиенты и буферы Adam (16 байт на параметр), плотный входной батч и активации; без накладных "
-           "расходов PyTorch и аллокатора.", "",
-           _fmt(df, [("train_peak_rss_delta_mb", "ОП обуч. (замер), МБ", 1),
-                     ("mem_estimate_train_mb", "ОП обуч. (оценка), МБ", 1),
-                     ("infer_peak_rss_delta_mb", "ОП инференса (замер), МБ", 1),
-                     ("mem_estimate_infer_mb", "ОП инференса (оценка), МБ", 1)]), ""]
+                     ("train_time_total_s", "Обучение, с", 1),
+                     ("epoch_time_mean_s", "Эпоха, с", 2)]), "",
+           "### Время инференса", "",
+           "| Модель | A, с | A, мс/об. | B, с | B, мс/об. | challenge, с | challenge, мс/об. |",
+           "|---|---|---|---|---|---|---|"]
+    for _, r in df.iterrows():
+        md.append(
+            f"| {r['model']} | {r['A_infer_time_total_s_mean']:.2f} | "
+            f"{r['A_infer_ms_per_object_mean']:.4f} | {r['B_infer_time_total_s_mean']:.2f} | "
+            f"{r['B_infer_ms_per_object_mean']:.4f} | {r['C_infer_time_total_s_mean']:.2f} | "
+            f"{r['C_infer_ms_per_object_mean']:.4f} |")
+    md += ["", "### Пиковая память", "",
+           _fmt(df, [("train_peak_ram_mb", "RAM обуч., МБ", 1),
+                     ("train_peak_vram_mb", "VRAM обуч., МБ", 1),
+                     ("infer_peak_ram_mb", "RAM инференса, МБ", 1),
+                     ("infer_peak_vram_mb", "VRAM инференса, МБ", 1)]), "",
+           "### Устройство", "",
+           "| Модель | Устройство |", "|---|---|"]
+    for _, r in df.iterrows():
+        md.append(f"| {r['model']} | {r.get('device', '?')} |")
+    md.append("")
 
-    boot = C.OUT_DIR / "eval" / "bootstrap.json"
-    if boot.exists():
-        b = load_json(boot)
-        md += ["## Bootstrap 95% ДИ для PR-AUC", "",
-               "Ресэмплы общие для всех конфигураций; PR-AUC на ресэмпле усреднена по seed. "
-               "Тестовая B — вариант 0.", ""]
-        for s, res in b.items():
-            md += [f"### Выборка {s} (лучшая: {res['best']})", "",
-                   "| Конфигурация | PR-AUC | 95% ДИ | Отставание от лучшей | 95% ДИ отставания | Значимо хуже |",
-                   "|---|---|---|---|---|---|"]
-            for cfg, r in res["configs"].items():
-                md.append(f"| {cfg} | {r['pr_auc']:.4f} | [{r['ci95'][0]:.4f}; {r['ci95'][1]:.4f}] | "
-                          f"{r['diff_from_best']:.4f} | [{r['diff_ci95'][0]:.4f}; {r['diff_ci95'][1]:.4f}] | "
-                          f"{'да' if r['best_significantly_better'] else 'нет'} |")
-            md.append("")
+    if "fusion" in models:
+        md += ["## Параметры fusion по подсетям", ""]
+        tr0 = load_json(C.OUT_DIR / "train" / "fusion_seed0.json")
+        sub = {k: v for k, v in tr0["params"].items() if k.startswith("subnet_")}
+        md += ["| Подсеть | Параметров |", "|---|---|"]
+        for k, v in sub.items():
+            md.append(f"| {k} | {v} |")
+        md += [f"| классификатор | {tr0['params']['classifier']} |",
+               f"| всего | {tr0['params']['total']} |", ""]
 
-    shap_sum = C.OUT_DIR / "shap" / "summary.json"
-    if shap_sum.exists():
-        s = load_json(shap_sum)
-        singles = df[(df.config != "fusion") & ~df.config.isin(C.CONCAT_CONFIGS)]
-        best_single = singles.loc[singles["B_pr_auc_mean"].idxmax(), "config"]
-        md += ["## SHAP", "",
-               f"- Лучшая одногрупповая конфигурация по PR-AUC на B: **{best_single}**",
-               f"- Группа с наибольшим средним |SHAP| в fusion-модели: **{s['fusion_main_group']}**",
-               f"- Совпадают: **{'да' if best_single == s['fusion_main_group'] else 'нет'}**",
-               "- Таблицы: shap/top_features.csv, shap/group_contributions.csv; графики: shap/plots/", ""]
+    md += ["## Графики", "", "![](tradeoff_time_vs_recall.png)", "",
+           "![](pr_curves.png)", ""]
+    for cfg in C.CONFIGS:
+        if cfg in models:
+            md.append(f"![](loss_{cfg}.png)")
+    md.append("")
 
-    md += ["## Графики", "", "![](loss_curves.png)", "", "![](tradeoff_time_vs_prauc.png)", ""]
+    md += ["## Пропуски по семействам (challenge)", "",
+           "Семейство с family_confidence < 0.5 отнесено к «семейству не указано». "
+           "Доля пропущенных файлов (1 − recall) по всем ВПО challenge, среднее по 3 seed.", "",
+           _family_table(fam, models), ""]
+
+    md += _shap_section()
+    md += ["## Ограничения", "",
+           "- Хеширование imports/exports и секций даёт коллизии; интерпретация SHAP "
+           "на уровне отдельных API-функций и секций приближённая.",
+           "- Доля ВПО 5% — условная модель реальности; в реальности она обычно ниже 1%. "
+           "Порог выбран по FPR, поэтому recall и FPR переносятся на другой баланс, "
+           "но precision в реальности будет ниже.",
+           "- Значение FPR ≤ 1% выбрано по практике антивирусной индустрии и является "
+           "параметром эксперимента.",
+           "- Все замеры вычислительной стоимости сделаны на одном стенде и сравнимы "
+           "только между собой.", ""]
     (REP_DIR / "report.md").write_text("\n".join(md), encoding="utf-8")
     log.info("Отчёт: %s", REP_DIR / "report.md")

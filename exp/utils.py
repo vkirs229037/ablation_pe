@@ -1,5 +1,4 @@
-"""Общие функции: seed, разбор строковых значений, замер памяти, сведения о среде."""
-import ast
+"""Общие функции: seed, устройство, замер памяти, сведения о среде."""
 import importlib
 import json
 import logging
@@ -30,44 +29,32 @@ def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def setup_torch(threads: int) -> None:
     torch.set_num_threads(threads)
     torch.use_deterministic_algorithms(True)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
-# ---------------------------------------------------------------- разбор значений CSV
-def parse_value(v):
-    """Список/словарь, сохранённый в CSV строкой (JSON или Python-репрезентация)."""
-    if v is None:
-        return None
-    if isinstance(v, float) and np.isnan(v):
-        return None
-    if not isinstance(v, str):
-        return v
-    s = v.strip()
-    if not s:
-        return None
-    try:
-        return json.loads(s)
-    except (ValueError, TypeError):
-        pass
-    try:
-        return ast.literal_eval(s)
-    except (ValueError, SyntaxError, MemoryError, RecursionError):
-        return s
+def get_device() -> torch.device:
+    """Устройство по DEVICE (auto / cuda / cpu)."""
+    from . import config as C
+
+    if C.DEVICE == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if C.DEVICE == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("DEVICE=cuda, но CUDA недоступна")
+    return torch.device(C.DEVICE)
 
 
-def to_numeric(series) -> np.ndarray:
-    """Числовой столбец; True/False -> 1/0, нечисловое -> 0."""
-    import pandas as pd
-
-    if series.dtype == bool:
-        return series.astype(np.float64).to_numpy()
-    if series.dtype == object:
-        series = series.replace({"True": 1, "False": 0, "true": 1, "false": 0, True: 1, False: 0})
-    return pd.to_numeric(series, errors="coerce").fillna(0).to_numpy(dtype=np.float64)
+def synchronize() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 # ---------------------------------------------------------------- память
@@ -89,21 +76,15 @@ def _reset_peak_rss() -> bool:
     except OSError:
         return False
     hwm, rss = _status_bytes("VmHWM"), _status_bytes("VmRSS")
-    return hwm is not None and rss is not None and hwm - rss < 2 ** 20  # сброс сработал
+    return hwm is not None and rss is not None and hwm - rss < 2 ** 20
 
 
 class PeakMemory:
-    """Пиковый RSS процесса внутри блока with, за вычетом RSS на входе.
+    """Пиковый RSS процесса внутри блока with (абсолютный и прирост над входом).
 
-    tracemalloc не используется: он не видит тензоры PyTorch, выделенные в C++.
     Основной способ (Linux): перед блоком пик RSS (VmHWM) сбрасывается через
-    /proc/self/clear_refs, после блока VmHWM читается из /proc/self/status — пик
-    отслеживает само ядро, без опроса и пропусков коротких всплесков. Если это
-    недоступно, RSS опрашивается фоновым потоком с интервалом `interval` секунд.
-
-    Важно: аллокаторы (glibc, PyTorch) не возвращают освобождённую память системе и
-    переиспользуют её, поэтому корректный замер — только в «свежем» процессе, где
-    измеряемый код выполняется впервые (см. exp/workers.py).
+    /proc/self/clear_refs, после блока VmHWM читается из /proc/self/status.
+    Если это недоступно, RSS опрашивается фоновым потоком.
     """
 
     def __init__(self, interval: float = 0.005):
@@ -147,6 +128,37 @@ class PeakMemory:
         return self.peak / 2 ** 20
 
 
+class PeakVRAM:
+    """Пиковая память CUDA, выделенная PyTorch, внутри блока with."""
+
+    def __init__(self):
+        self.available = torch.cuda.is_available()
+
+    def __enter__(self):
+        if self.available:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            self.base = torch.cuda.memory_allocated()
+            self.peak = self.base
+        else:
+            self.base = self.peak = 0
+        return self
+
+    def __exit__(self, *exc):
+        if self.available:
+            torch.cuda.synchronize()
+            self.peak = torch.cuda.max_memory_allocated()
+        return False
+
+    @property
+    def delta_mb(self) -> float:
+        return (self.peak - self.base) / 2 ** 20 if self.available else 0.0
+
+    @property
+    def peak_mb(self) -> float:
+        return self.peak / 2 ** 20 if self.available else 0.0
+
+
 # ---------------------------------------------------------------- среда
 def environment_info(threads: int) -> dict:
     cpu_model = platform.processor()
@@ -158,12 +170,13 @@ def environment_info(threads: int) -> dict:
     except OSError:
         pass
     versions = {}
-    for name in ["torch", "numpy", "pandas", "sklearn", "scipy", "shap", "matplotlib", "psutil"]:
+    for name in ["torch", "numpy", "pandas", "sklearn", "scipy", "shap", "matplotlib",
+                 "psutil", "lightgbm"]:
         try:
             versions[name] = importlib.import_module(name).__version__
         except Exception:  # noqa: BLE001
             versions[name] = "n/a"
-    return {
+    info = {
         "cpu": cpu_model,
         "cpu_physical_cores": psutil.cpu_count(logical=False),
         "cpu_logical_cores": psutil.cpu_count(logical=True),
@@ -171,8 +184,14 @@ def environment_info(threads: int) -> dict:
         "os": platform.platform(),
         "python": platform.python_version(),
         "torch_threads": threads,
+        "cuda_available": torch.cuda.is_available(),
         "versions": versions,
     }
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        info["gpu"] = props.name
+        info["gpu_memory_gb"] = round(props.total_memory / 2 ** 30, 2)
+    return info
 
 
 # ---------------------------------------------------------------- json

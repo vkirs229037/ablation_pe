@@ -1,10 +1,8 @@
 """Запуск обучения и тестирования каждой модели в отдельном «свежем» процессе.
 
-Зачем: аллокаторы памяти (glibc, PyTorch) не возвращают освобождённую память системе
-и переиспользуют её. Если все модели обучаются в одном процессе, каждая следующая
-получает уже выделенную память, и прирост RSS оказывается почти нулевым или зависит
-от порядка запуска. В отдельном процессе (метод запуска spawn — чистый интерпретатор,
-без памяти родителя) измеряемый код выполняется впервые, и замер воспроизводим.
+Нужен для воспроизводимых замеров памяти: аллокаторы памяти не возвращают
+освобождённую память системе и переиспользуют её. В отдельном процессе
+(метод spawn) измеряемый код выполняется впервые.
 """
 import multiprocessing as mp
 
@@ -21,17 +19,31 @@ def _init():
 def train_worker(cfg: str, seed: int) -> None:
     _init()
     from . import prepared
-    from .train import train_one
 
-    train_one(prepared.load(), cfg, seed)
+    data = prepared.load()
+    if cfg == C.BASELINE_NAME:
+        from .baseline import train_baseline
+
+        train_baseline(data, seed)
+    else:
+        from .train import train_one
+
+        train_one(data, cfg, seed)
 
 
 def eval_worker(cfg: str, seed: int) -> None:
     _init()
     from . import prepared
-    from .evaluate import evaluate_one
 
-    evaluate_one(prepared.load(), cfg, seed)
+    data = prepared.load()
+    if cfg == C.BASELINE_NAME:
+        from .evaluate import evaluate_baseline
+
+        evaluate_baseline(data, seed)
+    else:
+        from .evaluate import evaluate_one
+
+        evaluate_one(data, cfg, seed)
 
 
 def run(fn, *args) -> None:

@@ -60,17 +60,19 @@ def open_vector(subset: str):
     return np.memmap(path, dtype=np.float32, mode="r", shape=(n, C.EXPECTED_DIM))
 
 
+def week_start(path: Path) -> str:
+    """Дата начала недели из имени официального файла EMBER 2024."""
+    m = _WEEK_RE.match(path.name)
+    if not m:
+        raise ValueError(
+            f"Не удалось извлечь неделю из имени {path.name}. "
+            "Ожидается формат ГГГГ-ММ-ДД_ГГГГ-ММ-ДД_..._train.jsonl."
+        )
+    return m.group(1)
+
+
 def _week_starts(paths: list[Path]) -> list[str]:
-    out = []
-    for p in paths:
-        m = _WEEK_RE.match(p.name)
-        if not m:
-            raise ValueError(
-                f"Не удалось извлечь неделю из имени {p.name}. "
-                "Ожидается формат ГГГГ-ММ-ДД_ГГГГ-ММ-ДД_..._train.jsonl."
-            )
-        out.append(m.group(1))
-    return out
+    return [week_start(p) for p in paths]
 
 
 def _week_map(paths: list[Path], offset: int = 0) -> dict[str, int]:

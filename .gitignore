@@ -10,3 +10,5 @@ __pycache__
 lit
 Исправления
 .tmp
+*lock*
+*.md

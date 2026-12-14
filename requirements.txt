@@ -8,5 +8,10 @@ matplotlib>=3.8
 psutil>=5.9
 joblib>=1.3
 lightgbm>=4.5
+# thrember импортирует SignedPEFile из signify.authenticode;
+# в signify>=0.9.0 этот экспорт убран, поэтому фиксируем 0.8.1.
+signify==0.8.1
+# Исправленный oscrypto (разбор версий OpenSSL с многозначными компонентами).
+oscrypto @ git+https://github.com/wbond/oscrypto.git@d5f3437ed24257895ae1edd9e503cfb352e635a8
 # EMBER feature version 3 vectorizer (не на PyPI):
 thrember @ git+https://github.com/FutureComputing4AI/EMBER2024.git@0ef753e81d98bf209f71b03cd331dfc190b5b54d
